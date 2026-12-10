@@ -4,6 +4,8 @@
 
 use crate::check::{check, CheckResult};
 use crate::convert::{parse_date, reschedule, DaySummary, Mode, Options, Slot, DT_FMT};
+use crate::convert::Level;
+use crate::normalize::tone_key;
 use chrono::NaiveDateTime;
 use crate::import_file::read;
 use crate::validate;
@@ -32,12 +34,15 @@ pub struct FixResult {
     pub after: CheckResult,
     /// lịch theo ngày sau khi xếp lại giờ (rỗng nếu không xếp)
     pub days: Vec<DaySummary>,
+    /// các lô `<tên>_loNN.xlsx` (rỗng nếu không chia)
+    pub lots: Vec<Lot>,
+    /// file `<tên>_loi.xlsx` và số dòng (khi tách dòng lỗi và có dòng lỗi)
+    pub error_file: Option<(PathBuf, usize)>,
 }
 
 /// File đã sửa: `<tên>_sach.xlsx` cạnh file import.
 pub fn clean_path(file: &Path) -> PathBuf {
-    let stem = file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    file.with_file_name(format!("{stem}_sach.xlsx"))
+    sibling(file, "_sach")
 }
 
 #[derive(Debug, Clone)]
@@ -46,12 +51,52 @@ pub struct FixOptions {
     pub lanes: u32,
     /// xếp lại giờ khám: (giờ bắt đầu, thời lượng ca, số bàn...) và cách xếp; None = giữ giờ
     pub schedule: Option<(Options, Mode)>,
+    /// chia lô: số dòng mỗi lô (None = không chia)
+    pub lot: Option<usize>,
+    /// khi chia lô: tách các dòng còn Lỗi ra `<tên>_loi.xlsx`
+    pub split_errors: bool,
 }
 
 impl FixOptions {
     pub fn lanes(lanes: u32) -> Self {
-        FixOptions { lanes, schedule: None }
+        FixOptions { lanes, schedule: None, lot: None, split_errors: false }
     }
+}
+
+/// Số dòng mỗi lô mặc định (để nhẹ hệ thống khi import)
+pub const LOT: usize = 500;
+
+/// Một lô đã ghi.
+#[derive(Debug, Clone)]
+pub struct Lot {
+    pub file: PathBuf,
+    pub rows: usize,
+    /// kết quả kiểm tra lại lô
+    pub after: CheckResult,
+}
+
+/// File cạnh file import: `<tên><suffix>.xlsx`
+fn sibling(file: &Path, suffix: &str) -> PathBuf {
+    let stem = file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    file.with_file_name(format!("{stem}{suffix}.xlsx"))
+}
+
+/// Ghi các dòng (đánh lại STT từ 1) rồi kiểm tra lại.
+fn write_part(tpl: &Template, templates: &[Template], rows: &[&Vec<String>], path: &Path, lanes: u32) -> Result<CheckResult, String> {
+    let tt = tpl.columns.iter().find(|c| c.code.is_empty() && tone_key(&c.title) == "tt").map(|c| c.idx);
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let mut r = (*r).clone();
+            if let Some(c) = tt {
+                r[c] = (i + 1).to_string();
+            }
+            r
+        })
+        .collect();
+    writer::write(tpl, &rows, path)?;
+    Ok(check(&read(path, templates)?, templates, lanes))
 }
 
 /// Nhãn trong nhật ký cho ô được xếp lại giờ
@@ -146,7 +191,29 @@ pub fn fix(file: &ImportFile, templates: &[Template], res: &CheckResult, fo: &Fi
     }
     writer::write(tpl, &values, &out_file)?;
     let after = check(&read(&out_file, templates)?, templates, lanes);
-    Ok(FixResult { out_file, changes, after, days })
+
+    // Chia lô
+    let mut lots = Vec::new();
+    let mut error_file = None;
+    if let Some(n) = fo.lot {
+        let bad: std::collections::HashSet<usize> =
+            after.issues.iter().filter(|i| i.level == Level::Loi).filter_map(|i| i.at.map(|a| a.0)).collect();
+        let (good, err): (Vec<(usize, &Vec<String>)>, Vec<_>) =
+            values.iter().enumerate().partition(|(i, _)| !fo.split_errors || !bad.contains(i));
+        for (k, chunk) in good.chunks(n.max(1)).enumerate() {
+            let rows: Vec<&Vec<String>> = chunk.iter().map(|(_, r)| *r).collect();
+            let file_k = sibling(&file.path, &format!("_lo{:02}", k + 1));
+            let after = write_part(tpl, templates, &rows, &file_k, lanes)?;
+            lots.push(Lot { file: file_k, rows: rows.len(), after });
+        }
+        if !err.is_empty() {
+            let rows: Vec<&Vec<String>> = err.iter().map(|(_, r)| *r).collect();
+            let p = sibling(&file.path, "_loi");
+            write_part(tpl, templates, &rows, &p, lanes)?;
+            error_file = Some((p, rows.len()));
+        }
+    }
+    Ok(FixResult { out_file, changes, after, days, lots, error_file })
 }
 
 #[cfg(test)]
@@ -272,7 +339,7 @@ mod tests {
         let f = read(&tmp.0, templates()).unwrap();
         let before = check(&f, templates(), 1);
         let sched = Options { lanes: 1, ..crate::testutil::options() };
-        let r = fix(&f, templates(), &before, &FixOptions { lanes: 1, schedule: Some((sched, mode)) }).unwrap();
+        let r = fix(&f, templates(), &before, &FixOptions { schedule: Some((sched, mode)), ..FixOptions::lanes(1) }).unwrap();
         let out = Tmp(r.out_file.clone());
         (before, r, tmp, out)
     }
@@ -302,6 +369,74 @@ mod tests {
         let bad: Vec<_> = r.after.issues.iter().filter(|i| matches!(i.rule, "F4" | "E1")).collect();
         assert!(bad.is_empty(), "{bad:?}");
         assert_eq!(rules_at(&r.after, "NGAY_VAO").iter().filter(|x| x.0 == "C1").count(), 1);
+    }
+
+    // ---- Chia lô (T11) ----
+
+    /// 1.200 dòng hợp lệ, CCCD khác nhau; `bad` = các dòng bỏ trống HO_TEN (Lỗi C1)
+    fn many_rows(bad: &[usize]) -> Vec<Vec<String>> {
+        (0..1200)
+            .map(|i| {
+                let mut r = valid_row();
+                r[idx("SO_CCCD")] = format!("{:012}", 100_000_000_000u64 + i as u64);
+                if bad.contains(&i) {
+                    r[idx("HO_TEN")] = String::new();
+                }
+                r
+            })
+            .collect()
+    }
+
+    fn split_run(name: &str, rows: &[Vec<String>], split_errors: bool) -> (FixResult, Vec<Tmp>) {
+        let tmp = Tmp::new(name);
+        crate::writer::write(t(), rows, &tmp.0).unwrap();
+        let f = read(&tmp.0, templates()).unwrap();
+        let res = check(&f, templates(), 99);
+        let fo = FixOptions { lanes: 99, schedule: None, lot: Some(500), split_errors };
+        let r = fix(&f, templates(), &res, &fo).unwrap();
+        let mut keep = vec![tmp, Tmp(r.out_file.clone())];
+        keep.extend(r.lots.iter().map(|l| Tmp(l.file.clone())));
+        keep.extend(r.error_file.iter().map(|(p, _)| Tmp(p.clone())));
+        (r, keep)
+    }
+
+    fn tt_of(path: &Path) -> Vec<String> {
+        let f = read(path, templates()).unwrap();
+        f.rows.iter().map(|r| r.cells[0].text.clone()).collect()
+    }
+
+    #[test]
+    fn rows_are_split_into_lots_of_500_each_ready_and_renumbered() {
+        let (r, _keep) = split_run("lots", &many_rows(&[]), false);
+        assert_eq!(r.lots.iter().map(|l| l.rows).collect::<Vec<_>>(), vec![500, 500, 200]);
+        for l in &r.lots {
+            assert!(l.after.ready, "{}: {:?}", l.file.display(), l.after.issues.first());
+            assert_eq!(l.after.rows, l.rows);
+        }
+        assert!(r.lots[1].file.to_string_lossy().ends_with("_lo02.xlsx"));
+        let tt = tt_of(&r.lots[1].file);
+        assert_eq!((tt[0].as_str(), tt[499].as_str()), ("1", "500"));
+        assert!(r.error_file.is_none());
+    }
+
+    #[test]
+    fn split_errors_moves_rows_with_errors_to_loi_file() {
+        let (r, _keep) = split_run("lots_err", &many_rows(&[10, 700]), true);
+        assert_eq!(r.lots.iter().map(|l| l.rows).collect::<Vec<_>>(), vec![500, 500, 198]);
+        assert!(r.lots.iter().all(|l| l.after.ready));
+        let (p, n) = r.error_file.clone().unwrap();
+        assert_eq!(n, 2);
+        assert!(p.to_string_lossy().ends_with("_loi.xlsx"));
+        let f = read(&p, templates()).unwrap();
+        assert_eq!(f.rows.len(), 2);
+        assert_eq!(tt_of(&p), vec!["1", "2"]);
+    }
+
+    #[test]
+    fn without_split_errors_rows_with_errors_stay_in_lots() {
+        let (r, _keep) = split_run("lots_keep", &many_rows(&[10]), false);
+        assert_eq!(r.lots.iter().map(|l| l.rows).collect::<Vec<_>>(), vec![500, 500, 200]);
+        assert!(!r.lots[0].after.ready && r.lots[1].after.ready);
     }
 
     #[test]

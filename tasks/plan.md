@@ -244,7 +244,7 @@ Ghi lại `NGAY_VAO` và `THOI_GIAN_KET_THUC_KHAM`; vượt 23:59 thì dời san
 
 **Phụ thuộc:** T9 | **File:** `src/convert.rs`, `src/fix.rs` | **Cỡ:** M
 
-#### Task 11: Chia lô 500 dòng + `--fix` trên dòng lệnh
+#### Task 11: Chia lô 500 dòng + `--fix` trên dòng lệnh ✔
 **Mô tả:**
 - Chia sau khi sửa và xếp giờ: `_lo01.xlsx`, `_lo02.xlsx`…, mặc định 500 dòng, STT đánh lại từ 1 trong mỗi lô.
 - Tuỳ chọn tách các dòng còn Lỗi ra `_loi.xlsx`.

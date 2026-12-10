@@ -27,6 +27,8 @@ fn cli(args: &[String]) -> Result<i32, String> {
     let mut check_only = false;
     let mut fix_mode = false;
     let mut sched: Option<convert::Mode> = None;
+    let mut lot: Option<usize> = None;
+    let mut split_errors = false;
     let mut dir = job::default_template_dir();
     let mut opt = Options {
         start: NaiveTime::from_hms_opt(7, 0, 0).unwrap(),
@@ -42,7 +44,16 @@ fn cli(args: &[String]) -> Result<i32, String> {
             "--cli" => {}
             "--check" => check_only = true,
             "--fix" => fix_mode = true,
-            "--schedule" => {
+            "--lo" => {
+                lot = Some(val()?.parse().map_err(|_| "sai --lo (số dòng mỗi lô)")?);
+                fix_mode = true;
+            }
+            "--tach-loi" => {
+                split_errors = true;
+                lot = lot.or(Some(fix::LOT));
+                fix_mode = true;
+            }
+            "--schedule" | "--lich" => {
                 sched = Some(match val()?.as_str() {
                     "compact" | "don" => convert::Mode::Compact,
                     "fill" | "lap" => convert::Mode::FillOnly,
@@ -74,7 +85,7 @@ fn cli(args: &[String]) -> Result<i32, String> {
     }
     let src_path = src.ok_or("Thiếu file nguồn")?;
     if check_only || fix_mode {
-        let fo = fix::FixOptions { lanes: opt.lanes, schedule: sched.map(|m| (opt.clone(), m)) };
+        let fo = fix::FixOptions { lanes: opt.lanes, schedule: sched.map(|m| (opt.clone(), m)), lot, split_errors };
         return run_check(&src_path, &tpls, &fo, fix_mode);
     }
     let src = job::load_source(&src_path, &tpls)?;
@@ -117,6 +128,12 @@ fn run_check(path: &std::path::Path, tpls: &[template::Template], fo: &fix::FixO
     if fix_mode {
         let r = fix::fix(&f, tpls, &res, fo)?;
         println!("\nĐã sửa {} ô -> {}", r.changes.len(), r.out_file.display());
+        for l in &r.lots {
+            println!("  Lô {} : {} dòng, {}", l.file.display(), l.rows, if l.after.ready { "sẵn sàng import".to_string() } else { format!("còn {} lỗi", l.after.errors) });
+        }
+        if let Some((p, n)) = &r.error_file {
+            println!("  Dòng còn lỗi: {} dòng -> {}", n, p.display());
+        }
         for d in &r.days {
             println!("  {} : {} hồ sơ, {:?} -> {:?}, dời từ ngày trước {}", d.date, d.count, d.first_start.map(|t| t.time()), d.last_end.map(|t| t.time()), d.moved_in);
         }
