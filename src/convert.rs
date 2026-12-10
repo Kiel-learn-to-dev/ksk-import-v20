@@ -548,17 +548,23 @@ pub fn convert(src: &Source, tpl: &Template, opt: &Options) -> Output {
             }
         }
         if let Some(c) = col_of("THOI_GIAN_KET_THUC_KHAM") {
+            // Như khi sửa file import: giờ kết thúc trống / sai định dạng / không sau giờ khám
+            // -> tính theo giờ khám đã xếp: còn đọc được giờ ("7h05") thì lấy giờ đó, không thì giờ khám + thời lượng ca.
             let raw = src_val(row, "THOI_GIAN_KET_THUC_KHAM");
-            if !raw.is_empty() {
-                match parse_date(&raw) {
-                    Some((d, Some(t))) => out[c] = d.and_time(t).format(DT_FMT).to_string(),
-                    _ => {
-                        out[c] = raw.clone();
-                        push(&mut issues, "E1", Some(c), "THOI_GIAN_KET_THUC_KHAM", &raw, "Sai định dạng HH:mm DD/MM/YYYY".into());
-                    }
+            let parsed = parse_date(&raw).and_then(|(d, t)| Some(d.and_time(t?)));
+            let end = match (parsed, times[ri]) {
+                (Some(e), Some((s, _))) if e > s => Some(e),
+                (Some(e), None) => Some(e),
+                (_, Some((s, e))) => Some(if raw.is_empty() || parsed.is_some() { e } else { validate::end_by_time(&raw, s).unwrap_or(e) }),
+                (None, None) => None,
+            };
+            match end {
+                Some(e) => out[c] = e.format(DT_FMT).to_string(),
+                None if !raw.is_empty() => {
+                    out[c] = raw.clone();
+                    push(&mut issues, "E1", Some(c), "THOI_GIAN_KET_THUC_KHAM", &raw, "Sai định dạng HH:mm DD/MM/YYYY".into());
                 }
-            } else if let Some((_, e)) = times[ri] {
-                out[c] = e.format(DT_FMT).to_string();
+                None => {}
             }
         }
 
@@ -843,6 +849,29 @@ mod tests {
         assert_eq!(val(&out, 0, "NGAY_VAO"), "07:00 20/11/2026");
         assert_eq!(val(&out, 1, "NGAY_VAO"), "07:05 20/11/2026");
         assert_eq!(val(&out, 1, "THOI_GIAN_KET_THUC_KHAM"), "07:10 20/11/2026");
+    }
+
+    #[test]
+    fn bad_end_time_in_source_is_fixed_from_scheduled_exam_time() {
+        let codes: Vec<&str> = CODES.iter().copied().chain(["THOI_GIAN_KET_THUC_KHAM"]).collect();
+        let row = |end: &'static str, cccd: &'static str| {
+            let mut r = with(ok_row(), "SO_CCCD", cccd);
+            r.push(end);
+            r
+        };
+        let rows = [
+            row("7h03", "012345678901"),             // còn đọc được giờ -> 07:03
+            row("abc", "012345678902"),              // không đọc được -> 07:05 + 5
+            row("06:00 20/11/2026", "012345678903"), // trước giờ khám -> 07:10 + 5
+            row("07:17 20/11/2026", "012345678904"), // hợp lệ -> giữ
+            row("", "012345678905"),                 // trống -> giờ xếp
+        ];
+        let refs: Vec<&[&str]> = rows.iter().map(|r| r.as_slice()).collect();
+        let out = convert(&source(&codes, &refs), tpl(Group::Tu6Den18), &options());
+        let ends: Vec<&str> = (0..5).map(|i| val(&out, i, "THOI_GIAN_KET_THUC_KHAM")).collect();
+        assert_eq!(ends, ["07:03 20/11/2026", "07:10 20/11/2026", "07:15 20/11/2026", "07:17 20/11/2026", "07:25 20/11/2026"]);
+        let bad: Vec<_> = out.issues.iter().filter(|i| matches!(i.rule, "E1" | "F4")).collect();
+        assert!(bad.is_empty(), "{bad:?}");
     }
 
     #[test]

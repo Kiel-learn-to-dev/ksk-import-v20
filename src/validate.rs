@@ -245,12 +245,14 @@ pub fn cell(col: &Column, raw: &str) -> (String, Vec<Found>) {
                 c = format!("{}-{}", n.saturating_sub(5), n + 5);
             }
             if RE_PULSE.is_match(&c) {
+                // dạng chuẩn: "số - số" (có dấu cách hai bên gạch nối)
+                let c = c.replacen('-', " - ", 1);
                 if c != v {
-                    out.push(fixed(col, "E9", raw, &c, "Mạch phải theo dạng số-số"));
+                    out.push(fixed(col, "E9", raw, &c, "Mạch phải theo dạng số - số"));
                     v = c;
                 }
             } else {
-                out.push(found(col, "E9", raw, "Mạch phải theo dạng số-số, ví dụ 60-80"));
+                out.push(found(col, "E9", raw, "Mạch phải theo dạng số - số, ví dụ 60 - 80"));
             }
         }
         k @ (Kind::ProvinceCode | Kind::WardCode) => {
@@ -545,6 +547,12 @@ fn time_in(s: &str) -> Option<chrono::NaiveTime> {
     chrono::NaiveTime::from_hms_opt(c[1].parse().ok()?, c[2].parse().ok()?, 0)
 }
 
+/// Giờ kết thúc sai định dạng nhưng còn đọc được giờ ("07:05", "7h05"): giờ đó + ngày khám,
+/// nếu sau giờ khám và cách không quá 240 phút.
+pub fn end_by_time(raw: &str, start: NaiveDateTime) -> Option<NaiveDateTime> {
+    time_in(raw).map(|t| start.date().and_time(t)).filter(|e| *e > start && (*e - start).num_minutes() <= 240)
+}
+
 /// E1 / F4 của THOI_GIAN_KET_THUC_KHAM: giờ kết thúc sai định dạng hoặc không sau giờ khám
 /// -> đề xuất giờ đúng dựa vào giờ khám (NGAY_VAO) của chính dòng đó:
 /// - còn đọc được giờ (ví dụ "07:05", "7h05") và giờ đó sau giờ khám, cách không quá 240 phút: lấy giờ đó, ngày khám;
@@ -567,11 +575,7 @@ pub fn end_time_fixes(tpl: &Template, rows: &[Vec<String>]) -> Vec<(usize, &'sta
             Some(_) => "F4",
             None => "E1",
         };
-        let by_time = (rule == "E1")
-            .then(|| time_in(raw))
-            .flatten()
-            .map(|t| start.date().and_time(t))
-            .filter(|e| *e > start && (*e - start).num_minutes() <= 240);
+        let by_time = if rule == "E1" { end_by_time(raw, start) } else { None };
         let end = by_time.unwrap_or(start + dur);
         out.push((i, rule, end.format(DT_FMT).to_string()));
     }
@@ -854,17 +858,19 @@ mod tests {
 
     #[test]
     fn e9_pulse_must_be_number_dash_number() {
-        ok("MACH", "60-80");
-        fixed("MACH", "60 – 80", "E9", "60-80");
+        ok("MACH", "60 - 80");
+        fixed("MACH", "60-80", "E9", "60 - 80");
+        fixed("MACH", "60 – 80", "E9", "60 - 80");
+        fixed("MACH", "60 -80", "E9", "60 - 80");
         error("MACH", "nhanh", "E9");
     }
 
     #[test]
     fn e9_single_pulse_number_becomes_range_plus_minus_5() {
-        fixed("MACH", "80", "E9", "75-85");
-        fixed("MACH", "72", "E9", "67-77");
-        fixed("MACH", "100", "E9", "95-105");
-        error("MACH", "12", "E9"); // 7-17 không đúng dạng số-số 2-3 chữ số
+        fixed("MACH", "80", "E9", "75 - 85");
+        fixed("MACH", "72", "E9", "67 - 77");
+        fixed("MACH", "100", "E9", "95 - 105");
+        error("MACH", "12", "E9"); // 7-17 không đúng dạng số - số 2-3 chữ số
         error("MACH", "nhanh", "E9");
     }
 
