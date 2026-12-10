@@ -1,7 +1,8 @@
 //! Dữ liệu cho trang "Kiểm tra & sửa file import" của giao diện (không dính Win32, để test được).
 
 use crate::check::{self, CheckResult};
-use crate::convert::Level;
+use crate::convert::{DaySummary, Level, Mode, Options};
+use crate::fix::{self, FixOptions};
 use crate::import_file::{self, ImportFile};
 use crate::report;
 use crate::template::Template;
@@ -31,6 +32,8 @@ pub enum Filter {
 pub struct CheckItem {
     pub path: PathBuf,
     pub result: Result<(ImportFile, CheckResult), String>,
+    /// kết quả lần "Lưu file sạch" gần nhất
+    pub saved: Option<Saved>,
 }
 
 /// Một dòng của bảng: các ô, màu, có in đậm không.
@@ -41,7 +44,7 @@ pub fn check_path(path: &Path, templates: &[Template], lanes: u32) -> CheckItem 
         let r = check::check(&f, templates, lanes);
         (f, r)
     });
-    CheckItem { path: path.to_path_buf(), result }
+    CheckItem { path: path.to_path_buf(), result, saved: None }
 }
 
 fn file_name(p: &Path) -> String {
@@ -111,6 +114,67 @@ pub fn export_report(item: &CheckItem, templates: &[Template]) -> Result<PathBuf
     let p = check::report_path(&item.path);
     report::write_check(&p, f, r.template.and_then(|i| templates.get(i)), r, None)?;
     Ok(p)
+}
+
+/// Kết quả "Lưu file sạch".
+pub struct Saved {
+    /// số ô đã sửa
+    pub changes: usize,
+    /// file báo lỗi của file sạch (kèm sheet "Đã sửa")
+    pub report: PathBuf,
+    /// bảng file đầu ra: File | Số dòng | Lỗi | Cảnh báo | Kết luận
+    pub rows: Vec<Row>,
+}
+
+/// Lịch theo ngày nếu xếp lại giờ với `opt` / `mode` (giống hệt lúc lưu).
+pub fn preview(item: &CheckItem, templates: &[Template], opt: &Options, mode: Mode) -> Vec<DaySummary> {
+    let Ok((_, r)) = &item.result else { return Vec::new() };
+    let Some(tpl) = r.template.and_then(|i| templates.get(i)) else { return Vec::new() };
+    let mut values = r.values.clone();
+    fix::reschedule_values(tpl, &mut values, opt, mode).1
+}
+
+/// Dòng bảng lịch: Ngày | Số hồ sơ | Bắt đầu | Kết thúc | Ghi chú
+pub fn schedule_rows(days: &[DaySummary]) -> Vec<Row> {
+    let hm = |t: Option<chrono::NaiveDateTime>| t.map(|t| t.format("%H:%M").to_string()).unwrap_or("-".into());
+    let five_pm = chrono::NaiveTime::from_hms_opt(17, 0, 0).unwrap();
+    days.iter()
+        .map(|d| {
+            let (note, tone) = if d.moved_in > 0 {
+                (format!("gồm {} hồ sơ dời từ ngày trước (vượt 23:59)", d.moved_in), Tone::Orange)
+            } else if d.last_end.is_some_and(|t| t.time() > five_pm) {
+                ("kết thúc sau 17:00".to_string(), Tone::Orange)
+            } else {
+                (String::new(), Tone::Normal)
+            };
+            (vec![d.date.format("%d/%m/%Y").to_string(), d.count.to_string(), hm(d.first_start), hm(d.last_end), note], tone, false)
+        })
+        .collect()
+}
+
+/// Dòng bảng file đầu ra theo kết quả kiểm tra lại
+fn out_row(path: &Path, rows: usize, r: &CheckResult) -> Row {
+    let (verdict, tone) = if r.ready {
+        ("✔ Sẵn sàng import".to_string(), Tone::Green)
+    } else {
+        (format!("✖ Còn {} lỗi", r.errors), Tone::Red)
+    };
+    (vec![file_name(path), rows.to_string(), r.errors.to_string(), r.warnings.to_string(), verdict], tone, true)
+}
+
+/// Sửa tự động (+ xếp giờ, chia lô theo `fo`), ghi các file đầu ra và kiểm tra lại từng file.
+pub fn save(item: &CheckItem, templates: &[Template], fo: &FixOptions) -> Result<Saved, String> {
+    let (f, res) = item.result.as_ref().map_err(|e| e.clone())?;
+    let r = fix::fix(f, templates, res, fo)?;
+    let clean = import_file::read(&r.out_file, templates)?;
+    let report = check::report_path(&r.out_file);
+    report::write_check(&report, &clean, r.after.template.and_then(|i| templates.get(i)), &r.after, Some(&r.changes))?;
+    let mut rows = vec![out_row(&r.out_file, r.after.rows, &r.after)];
+    rows.extend(r.lots.iter().map(|l| out_row(&l.file, l.rows, &l.after)));
+    if let Some((p, n)) = &r.error_file {
+        rows.push((vec![file_name(p), n.to_string(), String::new(), String::new(), "✖ Dòng còn lỗi - phải sửa tay".into()], Tone::Red, true));
+    }
+    Ok(Saved { changes: r.changes.len(), report, rows })
 }
 
 #[cfg(test)]
@@ -205,6 +269,81 @@ mod tests {
         wb.save(&other.0).unwrap();
         assert!(!is_import_file(&other.0, templates()));
         assert!(!is_import_file(&Tmp::new("gc_nofile").0, templates()));
+    }
+
+    // ---- Lưu file sạch (T14) ----
+
+    /// 6 dòng cùng ngày, giờ lộn xộn / trùng / thiếu
+    fn timed_rows() -> Vec<Vec<String>> {
+        let vao = t().col_by_code("NGAY_VAO").unwrap().idx;
+        let kt = t().col_by_code("THOI_GIAN_KET_THUC_KHAM").unwrap().idx;
+        let cccd = t().col_by_code("SO_CCCD").unwrap().idx;
+        ["09:00", "07:10", "", "08:00", "07:10", "10:30"]
+            .iter()
+            .enumerate()
+            .map(|(i, hm)| {
+                let mut r = valid_row();
+                r[cccd] = format!("{:012}", 100_000_000_000u64 + i as u64);
+                r[vao] = if hm.is_empty() { "20/11/2026".into() } else { format!("{hm} 20/11/2026") };
+                r[kt] = String::new();
+                r
+            })
+            .collect()
+    }
+
+    fn opts() -> Options {
+        Options { interval: crate::convert::Interval::Random(3, 7), lanes: 2, seed: 7, ..crate::testutil::options() }
+    }
+
+    fn cleanup(tmp: &Tmp, s: &Saved) -> Vec<Tmp> {
+        let mut v: Vec<Tmp> = ["_sach", "_sach_kiemtra", "_lo01", "_lo02", "_lo03", "_loi"]
+            .iter()
+            .map(|x| Tmp(tmp.0.with_file_name(format!("{}{x}.xlsx", tmp.0.file_stem().unwrap().to_string_lossy()))))
+            .collect();
+        v.push(Tmp(s.report.clone()));
+        v
+    }
+
+    #[test]
+    fn preview_schedule_matches_saved_file() {
+        let (tmp, it) = item("gc_prev", &timed_rows());
+        for mode in [Mode::Compact, Mode::FillOnly] {
+            let days = preview(&it, templates(), &opts(), mode);
+            assert!(!days.is_empty());
+            let fo = FixOptions { lanes: 2, schedule: Some((opts(), mode)), lot: None, split_errors: false };
+            let saved = save(&it, templates(), &fo).unwrap();
+            let _c = cleanup(&tmp, &saved);
+            // đọc lại file sạch: giờ đầu / cuối theo ngày khớp xem trước
+            let f = import_file::read(&check::report_path(&tmp.0).with_file_name(format!("{}_sach.xlsx", tmp.0.file_stem().unwrap().to_string_lossy())), templates()).unwrap();
+            let vao = t().col_by_code("NGAY_VAO").unwrap().idx;
+            let kt = t().col_by_code("THOI_GIAN_KET_THUC_KHAM").unwrap().idx;
+            let dt = |s: &str| chrono::NaiveDateTime::parse_from_str(s, crate::convert::DT_FMT).unwrap();
+            let starts: Vec<_> = f.rows.iter().map(|r| dt(&f.in_template_order(r)[vao].unwrap().text)).collect();
+            let ends: Vec<_> = f.rows.iter().map(|r| dt(&f.in_template_order(r)[kt].unwrap().text)).collect();
+            assert_eq!(days.iter().map(|d| d.count).sum::<usize>(), 6, "{mode:?}");
+            assert_eq!(days[0].first_start, starts.iter().min().copied(), "{mode:?}");
+            assert_eq!(days[0].last_end, ends.iter().max().copied(), "{mode:?}");
+            assert_eq!(schedule_rows(&days).len(), days.len());
+        }
+    }
+
+    #[test]
+    fn save_lists_every_output_file_with_its_verdict() {
+        let mut rows = timed_rows();
+        rows[1] = bad_row(); // còn lỗi C1 sau khi sửa
+        let (tmp, it) = item("gc_save", &rows);
+        let fo = FixOptions { lanes: 2, schedule: Some((opts(), Mode::Compact)), lot: Some(3), split_errors: true };
+        let s = save(&it, templates(), &fo).unwrap();
+        let _c = cleanup(&tmp, &s);
+        let names: Vec<&str> = s.rows.iter().map(|r| r.0[0].as_str()).collect();
+        assert_eq!(names.len(), 4, "{names:?}"); // _sach, _lo01, _lo02, _loi
+        assert!(names[0].ends_with("_sach.xlsx") && names[1].ends_with("_lo01.xlsx") && names[2].ends_with("_lo02.xlsx") && names[3].ends_with("_loi.xlsx"), "{names:?}");
+        assert_eq!(s.rows[1].1, Tone::Green);
+        assert_eq!(s.rows[1].0[1], "3");
+        assert_eq!(s.rows[3].1, Tone::Red);
+        assert_eq!(s.rows[3].0[1], "1");
+        assert!(s.changes > 0);
+        assert!(s.report.exists());
     }
 
     #[test]

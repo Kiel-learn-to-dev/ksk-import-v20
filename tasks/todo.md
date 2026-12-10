@@ -16,5 +16,5 @@
 - [x] T12 Tự kiểm lại sau chuyển đổi
 - [ ] Mốc: Lõi hoàn chỉnh
 - [x] T13 GUI trang kiểm tra
-- [ ] T14 GUI sửa + xếp giờ + chia lô
+- [x] T14 GUI sửa + xếp giờ + chia lô
 - [ ] Mốc: Hoàn thành

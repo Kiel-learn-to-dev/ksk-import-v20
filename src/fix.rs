@@ -123,7 +123,7 @@ const SCHED: &str = "Xếp lịch";
 
 /// Xếp lại NGAY_VAO / THOI_GIAN_KET_THUC_KHAM trong `values`.
 /// Trả về các ô đã xếp (dòng, cột, nhãn) và tóm tắt theo ngày. Dòng thiếu / sai ngày giữ nguyên.
-fn reschedule_values(tpl: &Template, values: &mut [Vec<String>], opt: &Options, mode: Mode) -> (Vec<(usize, usize, String)>, Vec<DaySummary>) {
+pub fn reschedule_values(tpl: &Template, values: &mut [Vec<String>], opt: &Options, mode: Mode) -> (Vec<(usize, usize, String)>, Vec<DaySummary>) {
     let Some(sc) = tpl.col_by_code("NGAY_VAO").map(|c| c.idx) else { return (Vec::new(), Vec::new()) };
     let ec = tpl.col_by_code("THOI_GIAN_KET_THUC_KHAM").map(|c| c.idx);
     let dt = |s: &str| NaiveDateTime::parse_from_str(s.trim(), DT_FMT).ok();

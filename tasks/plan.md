@@ -281,7 +281,7 @@ Ghi lại `NGAY_VAO` và `THOI_GIAN_KET_THUC_KHAM`; vượt 23:59 thì dời san
 
 **Phụ thuộc:** T8 | **File:** `src/gui.rs`, `src/gui_check.rs` | **Cỡ:** M
 
-#### Task 14: GUI – sửa tự động, xếp giờ, chia lô
+#### Task 14: GUI – sửa tự động, xếp giờ, chia lô ✔
 **Mô tả:**
 - Ô "Sửa tự động"; khung giờ khám (dùng chung với trang chuyển đổi) kèm chế độ Dồn lịch / Chỉ lấp; "Chia lô [500] dòng"; "Tách dòng lỗi".
 - Bảng xem trước lịch cập nhật ngay khi đổi tuỳ chọn; nút "Lưu file sạch".

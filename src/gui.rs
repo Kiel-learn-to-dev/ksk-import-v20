@@ -1,7 +1,8 @@
 //! Giao diện Win32 gốc (user32 + comctl32 v6), nền sáng, không dùng GPU.
 #![allow(unsafe_op_in_unsafe_fn, clippy::missing_safety_doc)]
 
-use crate::convert::{self, Interval, Level, Options};
+use crate::convert::{self, Interval, Level, Mode, Options};
+use crate::fix::FixOptions;
 use crate::gui_check::{self, CheckItem, Filter, Tone};
 use crate::job::{self, JobResult};
 use crate::report;
@@ -62,6 +63,16 @@ const ID_CHK_EXPORT: u16 = 616;
 const ID_CHK_OPEN: u16 = 617;
 const ID_CHK_DIR: u16 = 618;
 const ID_LV_CHK_ISSUES: u16 = 619;
+const ID_CHK_TAB: u16 = 620;
+const ID_LV_CHK_SCHED: u16 = 621;
+const ID_LV_CHK_OUT: u16 = 622;
+const ID_CB_SCHED: u16 = 623;
+const ID_RB_COMPACT: u16 = 624;
+const ID_RB_FILL: u16 = 625;
+const ID_CB_LOT: u16 = 626;
+const ID_LOT_N: u16 = 627;
+const ID_CB_SPLIT: u16 = 628;
+const ID_CHK_SAVE: u16 = 629;
 
 const TITLE_CONVERT: &str = "Chuyển file Excel khám sức khoẻ sang template import V20";
 const TITLE_CHECK: &str = "Kiểm tra file import V20 trước khi đưa lên hệ thống";
@@ -341,6 +352,19 @@ struct Ui {
     chk_dir: HWND,
     chk_status: HWND,
     lv_chk_issues: HWND,
+    chk_tab: HWND,
+    lv_chk_sched: HWND,
+    lv_chk_out: HWND,
+    chk_note: HWND,
+    cb_sched: HWND,
+    rb_compact: HWND,
+    rb_fill: HWND,
+    cb_lot: HWND,
+    lot_n: HWND,
+    ud_lot: HWND,
+    lot_unit: HWND,
+    cb_split: HWND,
+    chk_save: HWND,
 }
 
 impl Ui {
@@ -348,17 +372,24 @@ impl Ui {
     fn convert_page(&self) -> Vec<HWND> {
         let mut v = vec![
             self.tpl_path, self.tpl_dir, self.tpl_reload, self.add, self.remove, self.clear, self.drop_hint, self.lv_files, self.tpl_for,
-            self.cb_tpl, self.lbl_start, self.start, self.lbl_lanes, self.lanes, self.ud_lanes, self.rb_fixed, self.fixed, self.ud_fixed,
-            self.fixed_unit, self.rb_random, self.rmin, self.ud_rmin, self.lbl_to, self.rmax, self.ud_rmax, self.rand_unit, self.reroll,
-            self.note, self.doctor, self.run, self.tab,
+            self.cb_tpl, self.doctor, self.run, self.tab,
         ];
         v.extend(self.tpl_lines);
         v
     }
+    /// Khung giờ khám dùng chung cho cả 2 trang
+    fn time_controls(&self) -> Vec<HWND> {
+        vec![
+            self.lbl_start, self.start, self.lbl_lanes, self.lanes, self.ud_lanes, self.rb_fixed, self.fixed, self.ud_fixed, self.fixed_unit,
+            self.rb_random, self.rmin, self.ud_rmin, self.lbl_to, self.rmax, self.ud_rmax, self.rand_unit, self.reroll, self.note,
+        ]
+    }
+    /// Control của trang kiểm tra (trừ các bảng trong tab, ẩn hiện theo tab)
     fn check_page(&self) -> Vec<HWND> {
         vec![
-            self.chk_add, self.chk_remove, self.chk_clear, self.chk_hint, self.lv_chk_files, self.chk_filter_lbl, self.chk_filter,
-            self.chk_export, self.chk_open, self.chk_dir, self.chk_status, self.lv_chk_issues,
+            self.chk_add, self.chk_remove, self.chk_clear, self.chk_hint, self.lv_chk_files, self.chk_export, self.chk_open, self.chk_dir,
+            self.chk_status, self.chk_tab, self.chk_note, self.cb_sched, self.rb_compact, self.rb_fill, self.cb_lot, self.lot_n, self.ud_lot,
+            self.lot_unit, self.cb_split, self.chk_save,
         ]
     }
 }
@@ -392,6 +423,8 @@ struct State {
     /// 0 = chuyển đổi, 1 = kiểm tra & sửa
     page: usize,
     checks: Vec<CheckItem>,
+    /// tab dưới của trang kiểm tra: 0 lỗi, 1 lịch, 2 file đã lưu
+    chk_tab: usize,
 }
 
 /// Mượn trạng thái; nếu đang được mượn (thông báo phát sinh trong lúc cập nhật) thì bỏ qua.
@@ -437,7 +470,7 @@ impl State {
         for &h in &self.all {
             let f = if h == u.title {
                 self.big
-            } else if h == u.run {
+            } else if h == u.run || h == u.chk_save {
                 self.bold
             } else {
                 self.font
@@ -630,6 +663,78 @@ impl State {
         }
         enable(u.chk_remove, has);
         enable(u.chk_clear, !self.checks.is_empty());
+        self.refresh_check_schedule();
+        self.refresh_check_outputs();
+        self.update_check_enabled();
+    }
+
+    /// Tuỳ chọn lưu file sạch theo các ô trên trang kiểm tra
+    unsafe fn fix_options(&self) -> Result<FixOptions, String> {
+        let u = &self.ui;
+        let opt = self.options()?;
+        let mode = if checked(u.rb_fill) { Mode::FillOnly } else { Mode::Compact };
+        Ok(FixOptions {
+            lanes: opt.lanes,
+            schedule: checked(u.cb_sched).then(|| (opt.clone(), mode)),
+            lot: checked(u.cb_lot).then(|| read_int(u.lot_n, 1, 100_000) as usize),
+            split_errors: checked(u.cb_lot) && checked(u.cb_split),
+        })
+    }
+
+    unsafe fn refresh_check_schedule(&self) {
+        let u = &self.ui;
+        let lv = u.lv_chk_sched;
+        lv_begin(lv);
+        let gray = |s: &str| (vec![String::new(), String::new(), String::new(), String::new(), s.to_string()], Tone::Gray, false);
+        let rows = match (self.check_target(), self.fix_options()) {
+            (None, _) => vec![],
+            (_, Err(e)) => vec![(vec![String::new(), String::new(), String::new(), String::new(), e], Tone::Red, false)],
+            (Some(c), Ok(fo)) => match &fo.schedule {
+                None => vec![gray("Không xếp lại giờ khám - giữ nguyên giờ trong file")],
+                Some((o, m)) => {
+                    let days = gui_check::preview(c, &self.templates, o, *m);
+                    if days.is_empty() { vec![gray("Không có dòng nào có ngày khám hợp lệ")] } else { gui_check::schedule_rows(&days) }
+                }
+            },
+        };
+        for (cells, tone, bold) in rows {
+            lv_add(lv, &cells, tag(tone_color(tone), bold, None));
+        }
+        lv_end(lv);
+    }
+
+    unsafe fn refresh_check_outputs(&self) {
+        let lv = self.ui.lv_chk_out;
+        lv_begin(lv);
+        if let Some(s) = self.check_target().and_then(|c| c.saved.as_ref()) {
+            for (cells, tone, bold) in &s.rows {
+                lv_add(lv, cells, tag(tone_color(*tone), *bold, None));
+            }
+        }
+        lv_end(lv);
+    }
+
+    unsafe fn update_check_enabled(&self) {
+        let u = &self.ui;
+        let sched = checked(u.cb_sched);
+        enable(u.rb_compact, sched);
+        enable(u.rb_fill, sched);
+        let lot = checked(u.cb_lot);
+        for h in [u.lot_n, u.ud_lot, u.lot_unit, u.cb_split] {
+            enable(h, lot);
+        }
+        let ok = self.check_target().is_some_and(|c| c.result.as_ref().is_ok_and(|(f, _)| f.template.is_some()));
+        enable(u.chk_save, ok && self.fix_options().is_ok());
+    }
+
+    unsafe fn show_check_tab(&self) {
+        let u = &self.ui;
+        let on = self.page == 1;
+        for (i, hs) in [vec![u.chk_filter_lbl, u.chk_filter, u.lv_chk_issues], vec![u.lv_chk_sched], vec![u.lv_chk_out]].iter().enumerate() {
+            for &h in hs {
+                show(h, on && self.chk_tab == i);
+            }
+        }
     }
 
     unsafe fn show_page(&self) {
@@ -639,6 +744,10 @@ impl State {
         }
         for h in u.check_page() {
             show(h, self.page == 1);
+        }
+        self.show_check_tab();
+        for h in u.time_controls() {
+            show(h, true);
         }
         set_text(u.title, if self.page == 0 { TITLE_CONVERT } else { TITLE_CHECK });
         if self.page == 0 {
@@ -887,27 +996,7 @@ impl State {
         let y3 = top + g1h + 8;
         let g3h = 168;
         sec(lx, y3, LEFT_W, g3h, "3. Giờ khám  (NGAY_VAO = giờ + ngày khám trong file nguồn)");
-        let y = y3 + 34;
-        put(u.lbl_start, ix, y, 150, 26);
-        put(u.start, ix + 150, y, 64, 26);
-        put(u.lbl_lanes, ix + 240, y, 160, 26);
-        put(u.lanes, ix + 400, y, 46, 26);
-        put(u.ud_lanes, ix + 446, y, 20, 26);
-        let y = y + 32;
-        put(u.rb_fixed, ix, y, 140, 26);
-        put(u.fixed, ix + 150, y, 46, 26);
-        put(u.ud_fixed, ix + 196, y, 20, 26);
-        put(u.fixed_unit, ix + 222, y, 70, 26);
-        let y = y + 32;
-        put(u.rb_random, ix, y, 140, 26);
-        put(u.rmin, ix + 150, y, 46, 26);
-        put(u.ud_rmin, ix + 196, y, 20, 26);
-        put(u.lbl_to, ix + 222, y, 34, 26);
-        put(u.rmax, ix + 256, y, 46, 26);
-        put(u.ud_rmax, ix + 302, y, 20, 26);
-        put(u.rand_unit, ix + 328, y, 60, 26);
-        put(u.reroll, ix + iw - 80, y, 80, 28);
-        put(u.note, ix, y + 34, iw, 22);
+        self.layout_time(ix, iw, y3 + 34);
 
         // 4. Bác sĩ
         let y4 = y3 + g3h + 8;
@@ -972,30 +1061,92 @@ impl State {
         let mut sec = |x: i32, y: i32, ww: i32, hh: i32, t: &'static str| {
             secs.push((RECT { left: self.px(x), top: self.px(y), right: self.px(x + ww), bottom: self.px(y + hh) }, t));
         };
-        let (x, w) = (M, cw - 2 * M);
-        let (ix, iw) = (x + 12, w - 24);
-        // file
-        let h1 = ((ch - top) / 3).clamp(170, 260);
-        sec(x, top, w, h1, "1. File import cần kiểm tra");
+        // --- cột trái: sửa & lưu ---
+        let lx = M;
+        let (ix, iw) = (lx + 12, LEFT_W - 24);
+        let bottom = ch - M;
+        sec(lx, top, LEFT_W, bottom - top, "Sửa tự động & lưu file sạch");
+        let mut y = top + 34;
+        put(u.chk_note, ix, y, iw, 40);
+        y += 46;
+        put(u.cb_sched, ix, y, 150, 26);
+        put(u.rb_compact, ix + 160, y, 110, 26);
+        put(u.rb_fill, ix + 280, y, 110, 26);
+        y = self.layout_time(ix, iw, y + 32);
+        y += 10;
+        put(u.cb_lot, ix, y, 100, 26);
+        put(u.lot_n, ix + 110, y, 64, 26);
+        put(u.ud_lot, ix + 174, y, 20, 26);
+        put(u.lot_unit, ix + 200, y, 80, 26);
+        y += 32;
+        put(u.cb_split, ix, y, iw, 26);
+        put(u.chk_save, ix, (y + 40).max(bottom - 52), iw, 40);
+
+        // --- cột phải: file + tab ---
+        let rx = lx + LEFT_W + M;
+        let rw = cw - rx - M;
+        let (rix, riw) = (rx + 12, rw - 24);
+        let h1 = ((ch - top) * 2 / 5).clamp(200, 300);
+        sec(rx, top, rw, h1, "File import cần kiểm tra");
         let y = top + 34;
-        put(u.chk_add, ix, y, 100, 28);
-        put(u.chk_remove, ix + 106, y, 118, 28);
-        put(u.chk_clear, ix + 230, y, 70, 28);
-        put(u.chk_hint, ix + 310, y, iw - 310, 28);
-        put(u.lv_chk_files, ix, y + 36, iw, top + h1 - 12 - (y + 36));
-        lv_cols(u.lv_chk_files, &[0.34, 0.16, 0.08, 0.08, 0.09, 0.25], self.dpi);
-        // lỗi
-        let y2 = top + h1 + 8;
-        sec(x, y2, w, ch - M - y2, "2. Lỗi và cảnh báo theo ô (file đang chọn)");
-        let y = y2 + 34;
-        put(u.chk_filter_lbl, ix, y, 40, 28);
-        put(u.chk_filter, ix + 42, y, 150, 300);
-        put(u.chk_export, ix + 204, y, 120, 28);
-        put(u.chk_open, ix + 330, y, 90, 28);
-        put(u.chk_dir, ix + 426, y, 100, 28);
-        put(u.chk_status, ix + 536, y, iw - 536, 28);
-        put(u.lv_chk_issues, ix, y + 36, iw, ch - M - 12 - (y + 36));
+        put(u.chk_add, rix, y, 100, 28);
+        put(u.chk_remove, rix + 106, y, 118, 28);
+        put(u.chk_clear, rix + 230, y, 70, 28);
+        put(u.chk_hint, rix + 310, y, riw - 310, 28);
+        let by = top + h1 - 12 - 28;
+        put(u.lv_chk_files, rix, y + 36, riw, by - 6 - (y + 36));
+        put(u.chk_export, rix, by, 110, 28);
+        put(u.chk_open, rix + 116, by, 80, 28);
+        put(u.chk_dir, rix + 202, by, 100, 28);
+        put(u.chk_status, rix + 310, by, riw - 310, 28);
+        lv_cols(u.lv_chk_files, &[0.34, 0.16, 0.1, 0.09, 0.1, 0.21], self.dpi);
+
+        let ty = top + h1 + 8;
+        put(u.chk_tab, rx, ty, rw, bottom - ty);
+        let mut tr: RECT = zeroed();
+        GetWindowRect(u.chk_tab, &mut tr);
+        MapWindowPoints(null_mut(), u.main, &mut tr as *mut RECT as *mut POINT, 2);
+        send(u.chk_tab, TCM_ADJUSTRECT, 0, &mut tr as *mut _ as isize);
+        let (x0, y0, x1, y1) = (tr.left + self.px(4), tr.top + self.px(4), tr.right - self.px(4), tr.bottom - self.px(4));
+        let bh = self.px(28);
+        MoveWindow(u.chk_filter_lbl, x0, y0, self.px(40), bh, 1);
+        MoveWindow(u.chk_filter, x0 + self.px(42), y0, self.px(170), self.px(300), 1);
+        let ly = y0 + bh + self.px(6);
+        MoveWindow(u.lv_chk_issues, x0, ly, x1 - x0, y1 - ly, 1);
+        MoveWindow(u.lv_chk_sched, x0, y0, x1 - x0, y1 - y0, 1);
+        MoveWindow(u.lv_chk_out, x0, y0, x1 - x0, y1 - y0, 1);
         lv_cols(u.lv_chk_issues, &[0.07, 0.08, 0.05, 0.17, 0.16, 0.33, 0.14], self.dpi);
+        lv_cols(u.lv_chk_sched, &[0.18, 0.12, 0.12, 0.12, 0.46], self.dpi);
+        lv_cols(u.lv_chk_out, &[0.4, 0.1, 0.1, 0.1, 0.3], self.dpi);
+    }
+
+    /// Khung giờ khám (dùng chung 2 trang) bắt đầu ở `y` (DIP); trả về y cuối.
+    unsafe fn layout_time(&self, ix: i32, iw: i32, y: i32) -> i32 {
+        let u = &self.ui;
+        let put = |h: HWND, x: i32, y: i32, ww: i32, hh: i32| {
+            MoveWindow(h, self.px(x), self.px(y), self.px(ww.max(0)), self.px(hh.max(0)), 1);
+        };
+        put(u.lbl_start, ix, y, 150, 26);
+        put(u.start, ix + 150, y, 64, 26);
+        put(u.lbl_lanes, ix + 240, y, 160, 26);
+        put(u.lanes, ix + 400, y, 46, 26);
+        put(u.ud_lanes, ix + 446, y, 20, 26);
+        let y = y + 32;
+        put(u.rb_fixed, ix, y, 140, 26);
+        put(u.fixed, ix + 150, y, 46, 26);
+        put(u.ud_fixed, ix + 196, y, 20, 26);
+        put(u.fixed_unit, ix + 222, y, 70, 26);
+        let y = y + 32;
+        put(u.rb_random, ix, y, 140, 26);
+        put(u.rmin, ix + 150, y, 46, 26);
+        put(u.ud_rmin, ix + 196, y, 20, 26);
+        put(u.lbl_to, ix + 222, y, 34, 26);
+        put(u.rmax, ix + 256, y, 46, 26);
+        put(u.ud_rmax, ix + 302, y, 20, 26);
+        put(u.rand_unit, ix + 328, y, 60, 26);
+        put(u.reroll, ix + iw - 80, y, 80, 28);
+        put(u.note, ix, y + 34, iw, 22);
+        y + 34 + 22
     }
 
     /// Vẽ khung bo góc + tiêu đề cho từng mục. Tự vẽ thay cho BS_GROUPBOX vì groupbox
@@ -1150,6 +1301,8 @@ unsafe fn on_command(h: HWND, id: u16, code: u32) {
             with_state(|st| {
                 st.refresh_schedule();
                 st.update_enabled();
+                st.refresh_check_schedule();
+                st.update_check_enabled();
             });
         }
         ID_RB_FIXED | ID_RB_RANDOM if code == BN_CLICKED => {
@@ -1158,13 +1311,62 @@ unsafe fn on_command(h: HWND, id: u16, code: u32) {
                 set_check(st.ui.rb_random, id == ID_RB_RANDOM);
                 st.refresh_schedule();
                 st.update_enabled();
+                st.refresh_check_schedule();
+                st.update_check_enabled();
             });
         }
         ID_REROLL if code == BN_CLICKED => {
             with_state(|st| {
                 st.seed = fastrand::u64(..);
                 st.refresh_schedule();
+                st.refresh_check_schedule();
             });
+        }
+        ID_RB_COMPACT | ID_RB_FILL if code == BN_CLICKED => {
+            with_state(|st| {
+                set_check(st.ui.rb_compact, id == ID_RB_COMPACT);
+                set_check(st.ui.rb_fill, id == ID_RB_FILL);
+                st.refresh_check_schedule();
+            });
+        }
+        ID_CB_SCHED | ID_CB_LOT | ID_CB_SPLIT if code == BN_CLICKED => {
+            with_state(|st| {
+                st.update_check_enabled();
+                st.refresh_check_schedule();
+            });
+        }
+        ID_LOT_N if code == EN_CHANGE => {
+            with_state(|st| st.update_check_enabled());
+        }
+        ID_CHK_SAVE if code == BN_CLICKED => {
+            let old = SetCursor(LoadCursorW(null_mut(), IDC_WAIT));
+            let err = with_state(|st| {
+                let i = lv_selected(st.ui.lv_chk_files).first().copied().unwrap_or(0);
+                let fo = match st.fix_options() {
+                    Ok(f) => f,
+                    Err(e) => return Some(e),
+                };
+                let c = st.checks.get(i)?;
+                match gui_check::save(c, &st.templates, &fo) {
+                    Ok(s) => {
+                        let msg = format!("Đã sửa {} ô. Báo lỗi file sạch: {}", s.changes, file_name(&s.report));
+                        st.checks[i].saved = Some(s);
+                        st.refresh_check_outputs();
+                        st.chk_tab = 2;
+                        send(st.ui.chk_tab, TCM_SETCURSEL, 2, 0);
+                        st.show_check_tab();
+                        set_text(st.ui.chk_status, &msg);
+                        set_color(st.ui.chk_status, Some(ACCENT));
+                        None
+                    }
+                    Err(e) => Some(e),
+                }
+            })
+            .flatten();
+            SetCursor(old);
+            if let Some(e) = err {
+                MessageBoxW(h, w(&e).as_ptr(), w("Không lưu được file sạch").as_ptr(), MB_OK | MB_ICONWARNING);
+            }
         }
         ID_RUN if code == BN_CLICKED => {
             let old = SetCursor(LoadCursorW(null_mut(), IDC_WAIT));
@@ -1253,7 +1455,7 @@ unsafe fn on_notify(lp: LPARAM) -> LRESULT {
     let hdr = &*(lp as *const NMHDR);
     let id = hdr.idFrom as u16;
     match hdr.code {
-        NM_CUSTOMDRAW if matches!(id, ID_LV_FILES | ID_LV_SCHED | ID_LV_RES | ID_LV_CHK_FILES | ID_LV_CHK_ISSUES) => {
+        NM_CUSTOMDRAW if matches!(id, ID_LV_FILES | ID_LV_SCHED | ID_LV_RES | ID_LV_CHK_FILES | ID_LV_CHK_ISSUES | ID_LV_CHK_SCHED | ID_LV_CHK_OUT) => {
             let cd = &mut *(lp as *mut NMLVCUSTOMDRAW);
             match cd.nmcd.dwDrawStage {
                 CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as LRESULT,
@@ -1283,6 +1485,13 @@ unsafe fn on_notify(lp: LPARAM) -> LRESULT {
                     st.update_tpl_combo();
                 }
                 st.update_enabled();
+            });
+            0
+        }
+        TCN_SELCHANGE if id == ID_CHK_TAB => {
+            with_state(|st| {
+                st.chk_tab = send(st.ui.chk_tab, TCM_GETCURSEL, 0, 0).max(0) as usize;
+                st.show_check_tab();
             });
             0
         }
@@ -1585,6 +1794,46 @@ pub fn run() -> Result<(), String> {
             true,
         );
 
+        let chk_tab = mk.ctl("SysTabControl32", "", WS_CLIPSIBLINGS | WS_TABSTOP, 0, ID_CHK_TAB);
+        for (i, name) in ["Lỗi theo ô", "Lịch sau khi xếp", "Kết quả lưu"].iter().enumerate() {
+            let mut t = w(name);
+            let mut it: TCITEMW = zeroed();
+            it.mask = TCIF_TEXT;
+            it.pszText = t.as_mut_ptr();
+            send(chk_tab, TCM_INSERTITEMW, i, &it as *const _ as isize);
+        }
+        let lv_chk_sched = mk.list(
+            ID_LV_CHK_SCHED,
+            &[("Ngày khám", false), ("Số hồ sơ", true), ("Bắt đầu", true), ("Kết thúc", true), ("Ghi chú", false)],
+            true,
+        );
+        let lv_chk_out = mk.list(
+            ID_LV_CHK_OUT,
+            &[("File đã lưu", false), ("Số dòng", true), ("Lỗi", true), ("Cảnh báo", true), ("Kết luận (kiểm tra lại)", false)],
+            true,
+        );
+        let chk_note = mk.ctl(
+            "STATIC",
+            "Luôn sửa cho giống template: kiểu ô, khoảng trắng, định dạng, danh mục, mã tỉnh / xã, ID bác sĩ. File gốc giữ nguyên, ghi ra <tên>_sach.xlsx.",
+            SS_NOPREFIX,
+            0,
+            0,
+        );
+        set_color(chk_note, Some(GRAY));
+        let cb_sched = mk.ctl("BUTTON", "Xếp lại giờ khám:", BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 0, ID_CB_SCHED);
+        let rb_compact = mk.ctl("BUTTON", "Dồn lịch", BS_RADIOBUTTON as u32 | WS_TABSTOP, 0, ID_RB_COMPACT);
+        let rb_fill = mk.ctl("BUTTON", "Chỉ lấp", BS_RADIOBUTTON as u32 | WS_TABSTOP, 0, ID_RB_FILL);
+        set_check(cb_sched, true);
+        set_check(rb_compact, true);
+        let cb_lot = mk.ctl("BUTTON", "Chia lô", BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 0, ID_CB_LOT);
+        let lot_n = mk.edit(&crate::fix::LOT.to_string(), ID_LOT_N, true);
+        let ud_lot = mk.spin(lot_n, 1, 100_000, crate::fix::LOT as i32);
+        let lot_unit = mk.label("dòng / lô");
+        let cb_split = mk.ctl("BUTTON", "Tách dòng còn lỗi ra file <tên>_loi.xlsx", BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 0, ID_CB_SPLIT);
+        set_check(cb_lot, true);
+        set_check(cb_split, true);
+        let chk_save = mk.button("💾   Lưu file sạch", ID_CHK_SAVE);
+
         for (i, name) in ["Lịch khám dự kiến", "Kết quả chuyển đổi"].iter().enumerate() {
             let mut t = w(name);
             let mut it: TCITEMW = zeroed();
@@ -1592,6 +1841,8 @@ pub fn run() -> Result<(), String> {
             it.pszText = t.as_mut_ptr();
             send(tab, TCM_INSERTITEMW, i, &it as *const _ as isize);
         }
+        // control con mới tạo nằm dưới cùng z-order: đẩy 2 tab xuống đáy SAU khi tạo xong các bảng bên trong
+        SetWindowPos(chk_tab, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         SetWindowPos(tab, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 
         let ui = Ui {
@@ -1648,6 +1899,19 @@ pub fn run() -> Result<(), String> {
             chk_dir,
             chk_status,
             lv_chk_issues,
+            chk_tab,
+            lv_chk_sched,
+            lv_chk_out,
+            chk_note,
+            cb_sched,
+            rb_compact,
+            rb_fill,
+            cb_lot,
+            lot_n,
+            ud_lot,
+            lot_unit,
+            cb_split,
+            chk_save,
         };
         let dpi = GetDpiForWindow(main).max(96);
         STATE.with(|s| {
@@ -1668,6 +1932,7 @@ pub fn run() -> Result<(), String> {
                 seed: fastrand::u64(..),
                 page: 0,
                 checks: Vec::new(),
+                chk_tab: 0,
             })
         });
         // file truyền qua dòng lệnh (hoặc kéo thả lên icon exe) được nạp sẵn
