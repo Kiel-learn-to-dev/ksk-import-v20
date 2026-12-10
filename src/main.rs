@@ -9,6 +9,8 @@ mod source;
 mod template;
 mod writer;
 mod xlsx;
+#[cfg(test)]
+mod testutil;
 
 use chrono::NaiveTime;
 use convert::{Interval, Level, Options};

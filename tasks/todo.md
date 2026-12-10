@@ -1,6 +1,6 @@
 # Todo
 
-- [ ] T1 Khởi tạo git + test chốt hành vi chuyển đổi
+- [x] T1 Khởi tạo git + test chốt hành vi chuyển đổi
 - [ ] T2 Tách bộ luật ra validate.rs
 - [ ] T3 Mức Lỗi (chặn import)
 - [ ] Mốc: Nền móng

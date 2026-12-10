@@ -639,3 +639,115 @@ pub fn guess_group(src: &Source) -> Option<Group> {
     // chỉ tin khi một nhóm chiếm đa số rõ ràng
     count.into_values().max_by_key(|x| x.0).filter(|x| x.0 * 10 > total * 6).map(|x| x.1)
 }
+
+/// Test chốt hành vi hiện tại của `convert` (trước khi tách luật sang validate.rs).
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::template::Group;
+    use crate::testutil::{options, source, tpl};
+
+    const CODES: &[&str] = &[
+        "NGAY_VAO", "HO_TEN", "GIOI_TINH", "NGAY_SINH", "MA_DAN_TOC", "SO_CCCD", "TINH_CU_TRU", "XA_CU_TRU", "DIA_CHI",
+    ];
+
+    /// Một dòng hợp lệ, nhóm 6 đến dưới 18 tuổi (sinh 2015, khám 2026)
+    fn ok_row() -> Vec<&'static str> {
+        vec!["20/11/2026", "nguyễn văn a", "Nam", "15/03/2015", "Kinh", "012345678901", "Hà Nội", "Ba Đình", "Số 1 ngõ 2"]
+    }
+
+    fn with(mut row: Vec<&'static str>, code: &str, v: &'static str) -> Vec<&'static str> {
+        row[CODES.iter().position(|c| *c == code).unwrap()] = v;
+        row
+    }
+
+    fn run(rows: &[Vec<&'static str>]) -> Output {
+        let refs: Vec<&[&str]> = rows.iter().map(|r| r.as_slice()).collect();
+        convert(&source(CODES, &refs), tpl(Group::Tu6Den18), &options())
+    }
+
+    fn val<'a>(out: &'a Output, row: usize, code: &str) -> &'a str {
+        let c = tpl(Group::Tu6Den18).col_by_code(code).unwrap().idx;
+        &out.rows[row][c]
+    }
+
+    fn msgs(out: &Output, field: &str) -> Vec<String> {
+        out.issues.iter().filter(|i| i.field == field).map(|i| i.msg.clone()).collect()
+    }
+
+    #[test]
+    fn ho_ten_is_upper_cased() {
+        let out = run(&[ok_row()]);
+        assert_eq!(val(&out, 0, "HO_TEN"), "NGUYỄN VĂN A");
+    }
+
+    #[test]
+    fn cccd_with_11_digits_gets_leading_zero() {
+        let out = run(&[with(ok_row(), "SO_CCCD", "12345678901")]);
+        assert_eq!(val(&out, 0, "SO_CCCD"), "012345678901");
+        assert!(msgs(&out, "SO_CCCD").is_empty());
+    }
+
+    #[test]
+    fn cccd_with_wrong_length_is_warned() {
+        let out = run(&[with(ok_row(), "SO_CCCD", "12345")]);
+        assert_eq!(msgs(&out, "SO_CCCD"), vec!["Số CCCD/định danh không đủ 12 số (hoặc 9 số CMND)".to_string()]);
+    }
+
+    #[test]
+    fn invalid_birth_date_is_warned() {
+        let out = run(&[with(ok_row(), "NGAY_SINH", "31/02/2015")]);
+        assert!(msgs(&out, "NGAY_SINH").contains(&"Ngày không đúng định dạng DD/MM/YYYY".to_string()));
+    }
+
+    #[test]
+    fn list_value_is_normalized_to_catalog_spelling() {
+        let out = run(&[with(ok_row(), "GIOI_TINH", "nam")]);
+        assert_eq!(val(&out, 0, "GIOI_TINH"), "Nam");
+        assert!(msgs(&out, "GIOI_TINH").is_empty());
+    }
+
+    #[test]
+    fn list_value_outside_catalog_is_warned() {
+        let out = run(&[with(ok_row(), "GIOI_TINH", "xyz")]);
+        let m = msgs(&out, "GIOI_TINH");
+        assert_eq!(m.len(), 1);
+        assert!(m[0].starts_with("Giá trị không có trong danh mục"), "{m:?}");
+    }
+
+    #[test]
+    fn missing_required_field_is_warned() {
+        let out = run(&[with(ok_row(), "HO_TEN", "")]);
+        assert!(msgs(&out, "HO_TEN").iter().any(|m| m.starts_with("Thiếu trường bắt buộc")));
+    }
+
+    #[test]
+    fn duplicate_cccd_is_warned_on_both_rows() {
+        let out = run(&[ok_row(), ok_row()]);
+        let dup: Vec<_> = out.issues.iter().filter(|i| i.msg == "CCCD trùng với hồ sơ khác trong file").collect();
+        assert_eq!(dup.len(), 2);
+    }
+
+    #[test]
+    fn age_outside_template_group_is_warned() {
+        let out = run(&[with(ok_row(), "NGAY_SINH", "01/01/2000")]);
+        assert!(msgs(&out, "NGAY_SINH").iter().any(|m| m.contains("không thuộc nhóm")), "{:?}", out.issues);
+    }
+
+    #[test]
+    fn exam_time_is_scheduled_from_start_with_interval() {
+        let out = run(&[ok_row(), with(ok_row(), "SO_CCCD", "012345678902")]);
+        assert_eq!(val(&out, 0, "NGAY_VAO"), "07:00 20/11/2026");
+        assert_eq!(val(&out, 1, "NGAY_VAO"), "07:05 20/11/2026");
+        assert_eq!(val(&out, 1, "THOI_GIAN_KET_THUC_KHAM"), "07:10 20/11/2026");
+    }
+
+    #[test]
+    fn province_and_ward_are_resolved_with_codes() {
+        let out = run(&[ok_row()]);
+        assert_eq!(val(&out, 0, "TINH_CU_TRU"), "Thành phố Hà Nội");
+        assert_eq!(val(&out, 0, "MATINH_CU_TRU"), "01");
+        assert_eq!(val(&out, 0, "XA_CU_TRU"), "Phường Ba Đình");
+        assert!(msgs(&out, "TINH_CU_TRU/XA_CU_TRU").is_empty());
+    }
+}

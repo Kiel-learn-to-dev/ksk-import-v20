@@ -58,8 +58,8 @@ T11 GUI: trang kiểm tra (cần T6)
 - Viết test chốt hành vi hiện tại của `convert::convert`: giá trị các ô đầu ra và các cảnh báo tóm tắt, cho các tình huống CCCD 11 số, ngày sai, giá trị ngoài danh mục, thiếu trường bắt buộc, trùng CCCD và tuổi lệch nhóm.
 
 **Tiêu chí nghiệm thu:**
-- [ ] `cargo test` chạy và pass, có ít nhất 6 test mới cho `convert`
-- [ ] Test không dùng file dữ liệu thật
+- [x] `cargo test` chạy và pass, có ít nhất 6 test mới cho `convert`
+- [x] Test không dùng file dữ liệu thật
 
 **Kiểm chứng:** `cargo test`, `cargo build --release`
 **Phụ thuộc:** không | **File:** `.gitignore`, `src/testutil.rs`, `src/convert.rs` (tests), `src/main.rs` | **Cỡ:** S
