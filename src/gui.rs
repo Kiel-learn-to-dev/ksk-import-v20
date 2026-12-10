@@ -8,6 +8,7 @@ use crate::job::{self, JobResult};
 use crate::report;
 use crate::source::Source;
 use crate::template::{self, Template};
+use crate::update;
 use chrono::NaiveTime;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -73,6 +74,10 @@ const ID_CB_LOT: u16 = 626;
 const ID_LOT_N: u16 = 627;
 const ID_CB_SPLIT: u16 = 628;
 const ID_CHK_SAVE: u16 = 629;
+const ID_UPDATE: u16 = 701;
+/// Luồng cập nhật gửi kết quả về cửa sổ chính; lparam = Box<UpdMsg>
+const WM_APP_UPDATE: u32 = WM_APP + 1;
+const UPDATE_TEXT: &str = "Kiểm tra cập nhật";
 
 const TITLE_CONVERT: &str = "Chuyển file Excel khám sức khoẻ sang template import V20";
 const TITLE_CHECK: &str = "Kiểm tra file import V20 trước khi đưa lên hệ thống";
@@ -365,6 +370,9 @@ struct Ui {
     lot_unit: HWND,
     cb_split: HWND,
     chk_save: HWND,
+    // thanh trên, hiện ở cả 2 trang
+    ver: HWND,
+    upd: HWND,
 }
 
 impl Ui {
@@ -966,7 +974,11 @@ impl State {
         };
 
         let pw = 330;
-        put(u.title, M, 8, cw - 3 * M - pw, 32);
+        let (uw, vw) = (130, 56);
+        let ux = cw - M - pw - 8 - uw;
+        put(u.title, M, 8, ux - vw - 2 * M, 32);
+        put(u.ver, ux - vw - 6, 11, vw, 28);
+        put(u.upd, ux, 11, uw, 28);
         put(u.page_tab, cw - M - pw, 10, pw, 30);
         let top = 48;
         if self.page == 1 {
@@ -1241,6 +1253,7 @@ fn hiword(v: usize) -> u16 {
 
 unsafe fn on_command(h: HWND, id: u16, code: u32) {
     match id {
+        ID_UPDATE if code == BN_CLICKED => start_update_check(h, true),
         ID_TPL_DIR if code == BN_CLICKED => {
             let init = with_state(|st| st.tpl_dir.clone()).flatten();
             if let Some(d) = pick_folder(h, init) {
@@ -1595,11 +1608,141 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             SetCursor(old);
             0
         }
+        WM_APP_UPDATE => {
+            if lp != 0 {
+                on_update_msg(h, *Box::from_raw(lp as *mut UpdMsg));
+            }
+            0
+        }
         WM_DESTROY => {
             PostQuitMessage(0);
             0
         }
         _ => DefWindowProcW(h, msg, wp, lp),
+    }
+}
+
+// ---------- cập nhật từ GitHub ----------
+// Mạng chạy ở luồng nền; kết quả gửi về cửa sổ chính bằng WM_APP_UPDATE (lparam = Box<UpdMsg>).
+// Hộp thoại chỉ mở ở đây, ngoài with_state (vòng lặp modal cần mượn được trạng thái để vẽ / bố trí).
+
+enum UpdMsg {
+    Checked { manual: bool, res: Result<update::Release, String> },
+    Progress(u64, u64),
+    Downloaded(Result<PathBuf, String>),
+}
+
+/// Đang kiểm tra / tải: bỏ qua lần bấm thêm
+static UPD_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn post_upd(main: usize, m: UpdMsg) {
+    let p = Box::into_raw(Box::new(m));
+    // cửa sổ đã đóng thì PostMessage hỏng: tự giải phóng
+    if unsafe { PostMessageW(main as HWND, WM_APP_UPDATE, 0, p as isize) } == 0 {
+        drop(unsafe { Box::from_raw(p) });
+    }
+}
+
+unsafe fn upd_button(main: HWND, text: &str, on: bool) {
+    let b = GetDlgItem(main, ID_UPDATE as i32);
+    set_text(b, text);
+    enable(b, on);
+}
+
+unsafe fn msg_box(main: HWND, text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    MessageBoxW(main, w(text).as_ptr(), w("Cập nhật KSK import V20").as_ptr(), flags)
+}
+
+/// Báo lỗi và đề nghị mở trang tải về trên GitHub.
+unsafe fn offer_release_page(main: HWND, text: &str) {
+    let q = format!("{text}\n\nMở trang tải bản mới trên GitHub?");
+    if msg_box(main, &q, MB_YESNO | MB_ICONWARNING) == IDYES {
+        ShellExecuteW(main, w("open").as_ptr(), w(&update::releases_page()).as_ptr(), null(), null(), SW_SHOWNORMAL);
+    }
+}
+
+unsafe fn start_update_check(main: HWND, manual: bool) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if UPD_BUSY.swap(true, SeqCst) {
+        return;
+    }
+    upd_button(main, "Đang kiểm tra...", false);
+    let m = main as usize;
+    std::thread::spawn(move || post_upd(m, UpdMsg::Checked { manual, res: update::latest() }));
+}
+
+unsafe fn start_download(main: HWND, rel: update::Release) {
+    upd_button(main, "Đang tải...", false);
+    let m = main as usize;
+    std::thread::spawn(move || {
+        let mut last = u64::MAX;
+        let res = update::download(&rel, &mut |done, total| {
+            let pct = if total > 0 { done * 100 / total } else { 0 };
+            if total > 0 && pct != last {
+                last = pct;
+                post_upd(m, UpdMsg::Progress(done, total));
+            }
+        });
+        post_upd(m, UpdMsg::Downloaded(res));
+    });
+}
+
+unsafe fn on_update_msg(main: HWND, m: UpdMsg) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let done = || {
+        upd_button(main, UPDATE_TEXT, true);
+        UPD_BUSY.store(false, SeqCst);
+    };
+    match m {
+        UpdMsg::Checked { manual, res } => {
+            done();
+            match res {
+                Ok(rel) if rel.is_newer() => {
+                    let q = format!(
+                        "Đã có bản mới {} (đang dùng v{}).\n\nCập nhật ngay? Chương trình sẽ tải bản mới rồi tự khởi động lại; các file đang mở trong chương trình sẽ phải chọn lại.",
+                        rel.tag,
+                        update::VERSION
+                    );
+                    if msg_box(main, &q, MB_YESNO | MB_ICONQUESTION) == IDYES && !UPD_BUSY.swap(true, SeqCst) {
+                        start_download(main, rel);
+                    }
+                }
+                Ok(rel) => {
+                    if manual {
+                        let t = format!("Bạn đang dùng bản mới nhất (v{}; bản trên GitHub: {}).", update::VERSION, rel.tag);
+                        msg_box(main, &t, MB_OK | MB_ICONINFORMATION);
+                    }
+                }
+                Err(e) => {
+                    if manual {
+                        offer_release_page(main, &format!("Không kiểm tra được bản mới:\n{e}"));
+                    }
+                }
+            }
+        }
+        UpdMsg::Progress(d, t) => upd_button(main, &format!("Đang tải {}%", d * 100 / t.max(1)), false),
+        UpdMsg::Downloaded(res) => {
+            let installed = res.and_then(|new| {
+                update::install(&new).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&new);
+                })
+            });
+            match installed {
+                Ok(exe) => match update::launch(&exe) {
+                    Ok(()) => {
+                        DestroyWindow(main);
+                    }
+                    Err(e) => {
+                        done();
+                        msg_box(main, &format!("Đã cập nhật nhưng không tự mở lại được ({e}).\nHãy đóng rồi mở lại chương trình."), MB_OK | MB_ICONWARNING);
+                    }
+                },
+                Err(e) => {
+                    done();
+                    offer_release_page(main, &format!("Cập nhật không thành công:\n{e}"));
+                }
+            }
+        }
     }
 }
 
@@ -1693,7 +1836,7 @@ pub fn run() -> Result<(), String> {
         let main = CreateWindowExW(
             WS_EX_CONTROLPARENT,
             cls.as_ptr(),
-            w("KSK import V20").as_ptr(),
+            w(&format!("KSK import V20 - v{}", update::VERSION)).as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -1839,6 +1982,9 @@ pub fn run() -> Result<(), String> {
         set_check(cb_lot, true);
         set_check(cb_split, true);
         let chk_save = mk.button("💾   Lưu file sạch", ID_CHK_SAVE);
+        let ver = mk.ctl("STATIC", &format!("v{}", update::VERSION), SS_NOPREFIX | SS_CENTERIMAGE | SS_RIGHT, 0, 0);
+        set_color(ver, Some(GRAY));
+        let upd = mk.button(UPDATE_TEXT, ID_UPDATE);
 
         for (i, name) in ["Lịch khám dự kiến", "Kết quả chuyển đổi"].iter().enumerate() {
             let mut t = w(name);
@@ -1918,6 +2064,8 @@ pub fn run() -> Result<(), String> {
             lot_unit,
             cb_split,
             chk_save,
+            ver,
+            upd,
         };
         let dpi = GetDpiForWindow(main).max(96);
         STATE.with(|s| {
@@ -1981,6 +2129,8 @@ pub fn run() -> Result<(), String> {
         with_state(|st| st.layout());
         ShowWindow(main, SW_SHOW);
         UpdateWindow(main);
+        // kiểm tra bản mới ở luồng nền; chỉ hỏi khi có bản mới, lỗi mạng thì im lặng
+        start_update_check(main, false);
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

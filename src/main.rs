@@ -12,6 +12,7 @@ mod normalize;
 mod report;
 mod source;
 mod template;
+mod update;
 mod validate;
 mod writer;
 mod xlsx;
@@ -24,6 +25,13 @@ use std::path::PathBuf;
 
 /// Chạy dòng lệnh, trả về mã thoát (với `--check`: 0 = sẵn sàng import, 2 = còn lỗi).
 fn cli(args: &[String]) -> Result<i32, String> {
+    if args.iter().any(|a| a == "--version") {
+        println!("KSK import V20 v{}", update::VERSION);
+        return Ok(0);
+    }
+    if args.iter().any(|a| a == "--update") {
+        return cli_update();
+    }
     let mut src: Option<PathBuf> = None;
     let mut check_only = false;
     let mut fix_mode = false;
@@ -155,7 +163,23 @@ fn run_check(path: &std::path::Path, tpls: &[template::Template], fo: &fix::FixO
     Ok(if res.ready { 0 } else { 2 })
 }
 
+/// `--cli --update`: tải và thay exe bằng bản mới nhất trên GitHub (không tự chạy lại).
+fn cli_update() -> Result<i32, String> {
+    println!("Đang dùng v{}. Kiểm tra {} ...", update::VERSION, update::releases_page());
+    let rel = update::latest()?;
+    if !rel.is_newer() {
+        println!("Đã là bản mới nhất (bản trên GitHub: {}).", rel.tag);
+        return Ok(0);
+    }
+    println!("Có bản mới {}. Đang tải...", rel.tag);
+    let new = update::download(&rel, &mut |_, _| {})?;
+    let exe = update::install(&new)?;
+    println!("Đã cập nhật {} lên {}.", exe.display(), rel.tag);
+    Ok(0)
+}
+
 fn main() {
+    update::cleanup();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--cli") {
         match cli(&args) {
