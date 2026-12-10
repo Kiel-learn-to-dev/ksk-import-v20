@@ -127,7 +127,7 @@ pub fn launch(exe: &Path) -> Result<(), String> {
 /// Xoá `<exe>.old` / `<exe>.new` còn sót. Bản cũ có thể còn đang thoát nên thử lại vài lần ở luồng riêng.
 pub fn cleanup() {
     let Ok(exe) = std::env::current_exe() else { return };
-    let files: Vec<PathBuf> = [".old", ".new"].iter().map(|s| sibling(&exe, s)).filter(|p| p.exists()).collect();
+    let files: Vec<PathBuf> = [".old", ".new"].iter().map(|s| sibling(&exe, s)).filter(|p| std::fs::remove_file(p).is_err() && p.exists()).collect();
     if files.is_empty() {
         return;
     }

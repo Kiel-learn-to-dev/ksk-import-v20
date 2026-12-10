@@ -18,3 +18,4 @@
 - [x] T13 GUI trang kiểm tra
 - [x] T14 GUI sửa + xếp giờ + chia lô
 - [ ] Mốc: Hoàn thành
+- [x] Tự cập nhật từ GitHub Releases (v0.2.0, xem tasks/release.md)
