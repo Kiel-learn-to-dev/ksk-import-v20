@@ -16,6 +16,8 @@
 1. Tăng `version` trong `Cargo.toml` (ví dụ `0.2.0` → `0.2.1`), commit.
 2. `pwsh ./release.ps1 -Notes "Nội dung thay đổi"`:
    chạy test, build release, chép exe ra `../dist/KSK-import-V20.exe`, push, tạo Release `v<version>` đính kèm exe.
+   Gọi từ trong PowerShell (`& .\release.ps1 -Notes $n`). Không dùng `pwsh -File ... -Notes "- ..."`:
+   ghi chú bắt đầu bằng `-` sẽ bị hiểu là tên tham số và script dừng.
 3. Tên file đính kèm phải đúng `KSK-import-V20.exe` (khớp `update::ASSET`).
 
 ## Lưu ý
