@@ -1678,7 +1678,13 @@ pub fn run() -> Result<(), String> {
         wc.lpfnWndProc = Some(wndproc);
         wc.hInstance = hinst;
         wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
-        wc.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
+        // Icon nhúng từ app.rc (ID 1); thiếu thì dùng icon mặc định của Windows.
+        let app_icon = |cx, cy| LoadImageW(hinst, 1 as *const u16, IMAGE_ICON, GetSystemMetrics(cx), GetSystemMetrics(cy), 0);
+        wc.hIcon = app_icon(SM_CXICON, SM_CYICON);
+        if wc.hIcon.is_null() {
+            wc.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
+        }
+        wc.hIconSm = app_icon(SM_CXSMICON, SM_CYSMICON);
         wc.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
         wc.lpszClassName = cls.as_ptr();
         if RegisterClassExW(&wc) == 0 {
