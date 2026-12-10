@@ -40,6 +40,12 @@ pub struct CheckResult {
     pub ready: bool,
 }
 
+/// File báo lỗi kiểm tra: `<tên>_kiemtra.xlsx` cạnh file import.
+pub fn report_path(file: &std::path::Path) -> std::path::PathBuf {
+    let stem = file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    file.with_file_name(format!("{stem}_kiemtra.xlsx"))
+}
+
 /// Số serial ngày của Excel -> chữ theo định dạng cột (ngày hoặc giờ ngày).
 fn from_serial(v: f64, with_time: bool) -> Option<String> {
     if !(1.0..2_958_466.0).contains(&v) {

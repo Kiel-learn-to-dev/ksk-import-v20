@@ -1,6 +1,9 @@
 //! File báo lỗi (xlsx riêng, không đụng vào file import).
 
+use crate::check::CheckResult;
 use crate::convert::{Issue, Level, Output};
+use crate::import_file::ImportFile;
+use crate::validate;
 use crate::source::Source;
 use crate::template::Template;
 use rust_xlsxwriter::{Color, Format, FormatBorder, Workbook};
@@ -130,6 +133,98 @@ pub fn write(path: &Path, src: &Source, tpl: &Template, out: &Output, out_file: 
     }
     e(ws.set_column_width(1, 30))?;
     e(ws.set_column_width(3, 30))?;
+
+    wb.save(path).map_err(|e| format!("Không ghi được file báo lỗi {} (đang mở trong Excel?): {e}", path.display()))
+}
+
+/// Tổng hợp kết quả kiểm tra theo luật: (luật, mức, mô tả, số ô, số ô sửa tự động được), Lỗi trước.
+pub fn summarize_check(res: &CheckResult) -> Vec<(&'static str, Level, &'static str, usize, usize)> {
+    let mut m: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new();
+    for i in &res.issues {
+        let e = m.entry(i.rule).or_default();
+        e.0 += 1;
+        e.1 += i.fix.is_some() as usize;
+    }
+    let mut v: Vec<_> = m
+        .into_iter()
+        .map(|(id, (n, f))| (id, validate::level_of(id), validate::rule(id).desc, n, f))
+        .collect();
+    v.sort_by(|a, b| a.1.cmp(&b.1).then(b.3.cmp(&a.3)));
+    v
+}
+
+/// File báo lỗi kiểm tra file import: sheet Tóm tắt (theo luật) và Chi tiết (theo ô).
+pub fn write_check(path: &Path, file: &ImportFile, tpl: Option<&Template>, res: &CheckResult) -> Result<(), String> {
+    let mut wb = Workbook::new();
+    let bold = Format::new().set_bold().set_background_color(Color::RGB(0xD9E1F2)).set_border(FormatBorder::Thin);
+    let orange = Format::new().set_font_color(Color::RGB(0xB45F06));
+    let red = Format::new().set_font_color(Color::RGB(0xC00000)).set_bold();
+    let green = Format::new().set_font_color(Color::RGB(0x2E7D32)).set_bold();
+    let plain = Format::new();
+    let level_fmt = |l: Level| match l {
+        Level::Loi => &red,
+        Level::CanhBao => &orange,
+        Level::ThongTin => &plain,
+    };
+
+    let ws = wb.add_worksheet();
+    e(ws.set_name("Tóm tắt"))?;
+    let verdict = if res.ready { "SẴN SÀNG IMPORT" } else { "CHƯA IMPORT ĐƯỢC - còn lỗi" };
+    let info = [
+        ("File kiểm tra", file.path.display().to_string()),
+        ("Sheet", file.sheet_name.clone()),
+        ("Template", tpl.map(|t| t.file_name.clone()).unwrap_or_else(|| "(không nhận ra)".into())),
+        ("Nhóm", tpl.map(|t| t.group.label().to_string()).unwrap_or_default()),
+        ("Số dòng dữ liệu", res.rows.to_string()),
+        ("Số lỗi (chặn import)", res.errors.to_string()),
+        ("Số cảnh báo", res.warnings.to_string()),
+    ];
+    e(ws.write_string_with_format(0, 0, "Kết luận", &bold))?;
+    e(ws.write_string_with_format(0, 1, verdict, if res.ready { &green } else { &red }))?;
+    for (r, (k, v)) in info.iter().enumerate() {
+        e(ws.write_string_with_format(r as u32 + 1, 0, *k, &bold))?;
+        e(ws.write_string(r as u32 + 1, 1, v))?;
+    }
+    let mut r = info.len() as u32 + 2;
+    for (c, h) in ["Luật", "Mức", "Mô tả", "Số ô", "Sửa tự động được"].iter().enumerate() {
+        e(ws.write_string_with_format(r, c as u16, *h, &bold))?;
+    }
+    for (id, l, desc, n, f) in summarize_check(res) {
+        r += 1;
+        e(ws.write_string(r, 0, id))?;
+        e(ws.write_string_with_format(r, 1, l.label(), level_fmt(l)))?;
+        e(ws.write_string(r, 2, desc))?;
+        e(ws.write_number(r, 3, n as f64))?;
+        e(ws.write_number(r, 4, f as f64))?;
+    }
+    for (c, w) in [22, 60, 70, 10, 16].iter().enumerate() {
+        e(ws.set_column_width(c as u16, *w))?;
+    }
+
+    let ws = wb.add_worksheet();
+    e(ws.set_name("Chi tiết"))?;
+    let heads = ["Ô", "Mức", "Luật", "Trường", "Giá trị", "Nội dung", "Sửa tự động", "Giá trị đúng"];
+    for (c, h) in heads.iter().enumerate() {
+        e(ws.write_string_with_format(0, c as u16, *h, &bold))?;
+    }
+    for (i, is) in res.issues.iter().enumerate() {
+        let r = i as u32 + 1;
+        e(ws.write_string(r, 0, &is.cell))?;
+        e(ws.write_string_with_format(r, 1, is.level.label(), level_fmt(is.level)))?;
+        e(ws.write_string(r, 2, is.rule))?;
+        e(ws.write_string(r, 3, &is.field))?;
+        e(ws.write_string(r, 4, &is.value))?;
+        e(ws.write_string(r, 5, &is.msg))?;
+        e(ws.write_string(r, 6, if is.fix.is_some() { "Có" } else { "Không" }))?;
+        e(ws.write_string(r, 7, is.fix.as_deref().unwrap_or("")))?;
+    }
+    for (c, w) in [8, 10, 7, 26, 30, 80, 12, 30].iter().enumerate() {
+        e(ws.set_column_width(c as u16, *w))?;
+    }
+    if !res.issues.is_empty() {
+        e(ws.autofilter(0, 0, res.issues.len() as u32, 7))?;
+    }
+    e(ws.set_freeze_panes(1, 0))?;
 
     wb.save(path).map_err(|e| format!("Không ghi được file báo lỗi {} (đang mở trong Excel?): {e}", path.display()))
 }

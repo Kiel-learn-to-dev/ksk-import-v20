@@ -202,7 +202,7 @@ Hàm luật nhận dữ liệu **theo cột của template**, nên dùng lại �
 
 **Phụ thuộc:** T5, T6 | **File:** `src/check.rs` | **Cỡ:** M
 
-#### Task 8: `--check` trên dòng lệnh + file báo lỗi kiểm tra
+#### Task 8: `--check` trên dòng lệnh + file báo lỗi kiểm tra ✔
 **Mô tả:**
 - `--cli --check file.xlsx`: in kết luận và tóm tắt; mã thoát 0 nếu sẵn sàng import, 2 nếu còn Lỗi.
 - Ghi file `<tên>_kiemtra.xlsx`: sheet Tóm tắt (theo luật) và sheet Chi tiết (ô, mức, mã luật, trường, giá trị, nội dung, sửa tự động được hay không).
