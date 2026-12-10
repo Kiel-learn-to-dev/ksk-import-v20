@@ -21,6 +21,9 @@ Các luật kiểm tra lấy **từ chính template**: dấu `*` ở tiêu đề
 | Số dòng mỗi lô | **500** |
 | Ngày dạng số serial / ô kiểu Date của Excel | **Không chấp nhận.** Phải là chữ đúng định dạng template; sửa tự động thành chữ |
 | Tăng số bàn khi ngày đã có giờ | **Dồn lịch lại** |
+| Nguyên tắc chung | **Bắt buộc giống template.** Khác template thì sửa cho giống (sửa tự động nếu chắc chắn); không sửa được thì là Lỗi chặn import. Tool sinh ra để ngăn trạm y tế gom dữ liệu từ nhiều nguồn mà không kiểm tra lại |
+| Dấu thập phân | **Theo đúng từng cột của template**: cột nào hướng dẫn/ví dụ dùng dấu chấm thì dấu chấm, cột nào ví dụ dùng dấu phẩy thì dấu phẩy. Sai dấu → Lỗi, sửa tự động |
+| Mạch | **Bắt buộc dạng `số-số`** như ví dụ (`60-80`). Biến thể chuẩn hoá được (`60 - 80`, `60–80`) → sửa tự động; chỉ một số (`80`) hoặc chữ → Lỗi, trạm phải nhập lại (app không tự bịa khoảng) |
 
 ## Quyết định thiết kế
 
@@ -65,12 +68,14 @@ Ký hiệu: **L** = Lỗi (chặn import), **CB** = Cảnh báo, **TĐ** = sửa
 - E3. Họ tên không in hoa (`HO_TEN`, `NGUOI_GIAM_HO`, `HO_TEN_NGUOI_DI_CUNG`) → L, TĐ.
 - E4. CCCD / mã định danh không đủ 12 số (hoặc 9 số CMND): `SO_CCCD`, `SO_CCCD_NGH`, `SO_CCCD_NGUOI_DI_CUNG` → L.
 - E5. Số điện thoại không phải 10 số bắt đầu bằng 0: `DIEN_THOAI`, `DIEN_THOAI_NGH`, `DIEN_THOAI_NGUOI_DI_CUNG` → L (TĐ: bỏ khoảng trắng / dấu chấm; số 9 chữ số thì bù số 0).
-- E6. `CHIEU_CAO` không phải số, hoặc dùng dấu phẩy thập phân, hoặc quá 2 chữ số thập phân (hướng dẫn ghi rõ "dấu thập phân là dấu chấm") → L (TĐ đổi `,` thành `.`).
-- E7. Các cột số khác không phải số: `CAN_NANG`, `CHI_SO_BMI`, `NHIET_DO`, `NHIP_THO`, `CHIEU_DAI`, `VONG_DAU`, `CHU_VI_VONG_CANH_TAY`, `TUAN_THAI`, thính lực `TAI_*` → L. *Dấu thập phân của các cột này xem câu hỏi mở số 1.*
+- E6. Cột số dùng **sai dấu thập phân so với template** → L, TĐ (đổi dấu). Dấu của từng cột:
+  - **dấu chấm:** `CHIEU_CAO` (hướng dẫn ghi rõ dấu chấm, tối đa 2 chữ số thập phân), cùng các cột đo lường không có ví dụ dùng dấu phẩy: `CAN_NANG`, `CHIEU_DAI`, `VONG_DAU`, `CHU_VI_VONG_CANH_TAY`, `TUAN_THAI`, `CHIEU_DAI_TUOI_SD`, `CAN_NANG_TUOI_SD`;
+  - **dấu phẩy** (theo ví dụ của template): `CHI_SO_BMI` (23,43), `NHIET_DO` (36,8), `TAI_*_NOI_THAM` (0,5), `TAI_*_NOI_THUONG` (cùng nhóm thính lực).
+- E7. Cột số có giá trị không phải số (chữ, ký tự lạ) → L.
 - E8. `HUYET_AP` không theo dạng `số/số` (ví dụ `120/80`) → L.
-- E9. `MACH` không theo dạng `số - số` (ví dụ `60-80`) → L. *Xem câu hỏi mở số 2.*
+- E9. `MACH` không theo dạng `số-số` (ví dụ `60-80`) → L. Các biến thể `60 - 80`, `60–80`, `60 — 80` → TĐ về `60-80`. Chỉ một số hoặc chữ → L, không sửa tự động.
 - E10. Mã tỉnh không phải 2 số, mã xã không phải 5 số → L.
-- E11. Mã ICD-10 sai dạng: chữ cái + 2 số (+ `.x`), nhiều mã phân cách bằng `;` → CB (vì hướng dẫn cho phép cả "mã triệu chứng").
+- E11. Mã ICD-10 sai dạng: chữ cái + 2 số (+ `.x`), nhiều mã phân cách bằng `;` → L. Mã triệu chứng cũng thuộc ICD-10 (R00–R99), nên dùng chung một mẫu. Phân cách bằng `,` hoặc khoảng trắng, hoặc viết thường → TĐ.
 
 ### F. Logic giữa các trường
 - F1. Mã tỉnh không khớp tên tỉnh; xã không thuộc tỉnh; mã xã không khớp tên xã → L, TĐ (điền lại từ danh mục).
@@ -294,10 +299,9 @@ Ghi lại `NGAY_VAO` và `THOI_GIAN_KET_THUC_KHAM`; vượt 23:59 thì dời san
 |---|---|---|
 | Tách luật làm đổi kết quả chuyển đổi | Cao | Test chốt ở T1; T2 phải giữ đúng 8783 cảnh báo |
 | Luật mới báo nhầm hàng loạt trên dữ liệu thật | Trung bình | Mốc "Nền móng": chạy trên file thật, người dùng duyệt từng luật; mức nằm trong bảng, chỉnh nhanh |
-| Hướng dẫn template không nhất quán (dấu thập phân) | Trung bình | Câu hỏi mở 1; mặc định theo đúng ví dụ của từng cột |
+| Hướng dẫn template không nhất quán giữa các cột (dấu thập phân) | Trung bình | Đã chốt: theo từng cột; bảng dấu của từng cột có test riêng |
 | File người khác làm lệch cấu trúc nhiều | Thấp | Báo A1/A2 rồi dừng, không đoán |
 | `gui.rs` phình to | Thấp | Tách `gui_check.rs` ở T13 |
 
 ## Câu hỏi còn mở
-1. **Dấu thập phân.** Hướng dẫn `CHIEU_CAO` bắt dùng dấu chấm, nhưng ví dụ của `CHI_SO_BMI` (23,43), `NHIET_DO` (36,8) và thính lực nói thầm (0,5) lại dùng dấu phẩy. **Mặc định:** `CHIEU_CAO` bắt buộc dấu chấm; các cột còn lại nhận cả hai dấu.
-2. **Mạch.** Template ghi dạng `số - số` (60-80), nhưng thực tế hay nhập một số (80). **Mặc định:** một số là Cảnh báo, `số - số` là đúng; chữ hoặc ký tự lạ là Lỗi.
+Không còn. Mọi quyết định đã chốt ở bảng "Quyết định đã chốt".
