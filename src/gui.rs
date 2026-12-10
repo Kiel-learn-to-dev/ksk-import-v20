@@ -1,0 +1,1373 @@
+//! Giao diện Win32 gốc (user32 + comctl32 v6), nền sáng, không dùng GPU.
+#![allow(unsafe_op_in_unsafe_fn, clippy::missing_safety_doc)]
+
+use crate::convert::{self, Interval, Level, Options};
+use crate::job::{self, JobResult};
+use crate::report;
+use crate::source::Source;
+use crate::template::{self, Template};
+use chrono::NaiveTime;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::mem::{size_of, zeroed};
+use std::os::windows::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::Com::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::SystemServices::*;
+use windows_sys::Win32::UI::Controls::Dialogs::*;
+use windows_sys::Win32::UI::Controls::*;
+use windows_sys::Win32::UI::HiDpi::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+// ---------- hằng số ----------
+
+const ID_TPL_DIR: u16 = 101;
+const ID_TPL_RELOAD: u16 = 102;
+const ID_ADD: u16 = 201;
+const ID_REMOVE: u16 = 202;
+const ID_CLEAR: u16 = 203;
+const ID_LV_FILES: u16 = 204;
+const ID_CB_TPL: u16 = 205;
+const ID_START: u16 = 301;
+const ID_LANES: u16 = 302;
+const ID_RB_FIXED: u16 = 303;
+const ID_FIXED: u16 = 304;
+const ID_RB_RANDOM: u16 = 305;
+const ID_RMIN: u16 = 306;
+const ID_RMAX: u16 = 307;
+const ID_REROLL: u16 = 308;
+const ID_DOCTOR: u16 = 401;
+const ID_RUN: u16 = 402;
+const ID_TAB: u16 = 501;
+const ID_LV_SCHED: u16 = 502;
+const ID_LV_RES: u16 = 503;
+const ID_OPEN_OUT: u16 = 504;
+const ID_OPEN_REP: u16 = 505;
+const ID_OPEN_DIR: u16 = 506;
+
+const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    r as u32 | (g as u32) << 8 | (b as u32) << 16
+}
+const RED: u32 = rgb(200, 30, 30);
+const ORANGE: u32 = rgb(190, 110, 0);
+const GREEN: u32 = rgb(20, 130, 50);
+const GRAY: u32 = rgb(110, 110, 110);
+const ACCENT: u32 = rgb(0, 84, 153);
+
+/// Cột trái rộng cố định (DIP)
+const LEFT_W: i32 = 500;
+const M: i32 = 12;
+
+// ---------- tiện ích ----------
+
+fn w(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
+}
+
+/// Đường dẫn tuyệt đối, dấu \ kiểu Windows (explorer không hiểu "/" hay đường dẫn tương đối)
+fn win_path(p: &Path) -> String {
+    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    abs.display().to_string().replace('/', "\\")
+}
+
+fn open_path(p: &Path) {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("explorer").raw_arg(format!("\"{}\"", win_path(p))).spawn();
+}
+
+/// Mở thư mục chứa file và chọn sẵn file đó.
+/// Phải truyền nguyên dạng /select,"đường dẫn": nếu để Rust tự đặt ngoặc kép bao cả
+/// tham số thì explorer không hiểu và mở thư mục Documents.
+fn reveal(p: &Path) {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", win_path(p))).spawn();
+}
+
+unsafe fn send(h: HWND, msg: u32, wp: usize, lp: isize) -> isize {
+    SendMessageW(h, msg, wp, lp)
+}
+
+unsafe fn set_text(h: HWND, s: &str) {
+    SetWindowTextW(h, w(s).as_ptr());
+}
+
+unsafe fn get_text(h: HWND) -> String {
+    let n = GetWindowTextLengthW(h);
+    let mut buf = vec![0u16; n as usize + 1];
+    let got = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32);
+    String::from_utf16_lossy(&buf[..got.max(0) as usize])
+}
+
+unsafe fn enable(h: HWND, on: bool) {
+    EnableWindow(h, on as i32);
+}
+
+unsafe fn show(h: HWND, on: bool) {
+    ShowWindow(h, if on { SW_SHOW } else { SW_HIDE });
+}
+
+unsafe fn checked(h: HWND) -> bool {
+    send(h, BM_GETCHECK, 0, 0) as u32 == BST_CHECKED
+}
+
+unsafe fn set_check(h: HWND, on: bool) {
+    send(h, BM_SETCHECK, if on { BST_CHECKED as usize } else { 0 }, 0);
+}
+
+/// Đọc số nguyên trong ô nhập, giới hạn trong [lo, hi]
+unsafe fn read_int(h: HWND, lo: u32, hi: u32) -> u32 {
+    get_text(h).trim().parse::<u32>().unwrap_or(lo).clamp(lo, hi)
+}
+
+// ---------- màu chữ (dùng ở WM_CTLCOLORSTATIC và custom draw) ----------
+
+thread_local! {
+    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    static COLORS: RefCell<HashMap<usize, u32>> = RefCell::new(HashMap::new());
+    static BOLD: Cell<HFONT> = const { Cell::new(null_mut()) };
+}
+
+fn set_color(h: HWND, c: Option<u32>) {
+    COLORS.with(|m| {
+        let mut m = m.borrow_mut();
+        match c {
+            Some(c) => m.insert(h as usize, c),
+            None => m.remove(&(h as usize)),
+        };
+    });
+    unsafe {
+        InvalidateRect(h, null(), 1);
+    }
+}
+
+/// lParam của một dòng ListView: bit 0-23 màu, bit 24 = có màu, bit 25 = chữ đậm, bit 32.. = chỉ số file + 1
+fn tag(color: Option<u32>, bold: bool, file: Option<usize>) -> isize {
+    let mut v: u64 = 0;
+    if let Some(c) = color {
+        v |= (c as u64 & 0xFF_FFFF) | 1 << 24;
+    }
+    if bold {
+        v |= 1 << 25;
+    }
+    if let Some(f) = file {
+        v |= ((f as u64) + 1) << 32;
+    }
+    v as isize
+}
+
+fn tag_file(p: isize) -> Option<usize> {
+    let f = (p as u64) >> 32;
+    (f > 0).then(|| (f - 1) as usize)
+}
+
+// ---------- ListView ----------
+
+unsafe fn lv_setup(lv: HWND, cols: &[(&str, bool)]) {
+    send(
+        lv,
+        LVM_SETEXTENDEDLISTVIEWSTYLE,
+        0,
+        (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP) as isize,
+    );
+    SetWindowTheme(lv, w("Explorer").as_ptr(), null());
+    for (i, (name, right)) in cols.iter().enumerate() {
+        let mut t = w(name);
+        let mut c: LVCOLUMNW = zeroed();
+        c.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
+        c.fmt = if *right { LVCFMT_RIGHT } else { LVCFMT_LEFT };
+        c.cx = 100;
+        c.pszText = t.as_mut_ptr();
+        send(lv, LVM_INSERTCOLUMNW, i, &c as *const _ as isize);
+    }
+}
+
+/// Chia lại độ rộng cột theo tỉ lệ, cột cuối lấy phần còn lại
+unsafe fn lv_cols(lv: HWND, fracs: &[f32], dpi: u32) {
+    let mut rc: RECT = zeroed();
+    GetClientRect(lv, &mut rc);
+    let total = (rc.right - GetSystemMetricsForDpi(SM_CXVSCROLL, dpi)).max(100);
+    let mut used = 0;
+    for (i, f) in fracs.iter().enumerate() {
+        let cw = if i + 1 == fracs.len() { (total - used).max(40) } else { (total as f32 * f) as i32 };
+        used += cw;
+        send(lv, LVM_SETCOLUMNWIDTH, i, cw as isize);
+    }
+}
+
+unsafe fn lv_add(lv: HWND, cells: &[String], param: isize) -> usize {
+    let n = send(lv, LVM_GETITEMCOUNT, 0, 0) as i32;
+    let mut t0 = w(&cells[0]);
+    let mut it: LVITEMW = zeroed();
+    it.mask = LVIF_TEXT | LVIF_PARAM;
+    it.iItem = n;
+    it.pszText = t0.as_mut_ptr();
+    it.lParam = param;
+    let row = send(lv, LVM_INSERTITEMW, 0, &it as *const _ as isize) as usize;
+    for (i, c) in cells.iter().enumerate().skip(1) {
+        let mut t = w(c);
+        let mut si: LVITEMW = zeroed();
+        si.iSubItem = i as i32;
+        si.pszText = t.as_mut_ptr();
+        send(lv, LVM_SETITEMTEXTW, row, &si as *const _ as isize);
+    }
+    row
+}
+
+unsafe fn lv_selected(lv: HWND) -> Vec<usize> {
+    let mut v = Vec::new();
+    let mut i: isize = -1;
+    loop {
+        i = send(lv, LVM_GETNEXTITEM, i as usize, LVNI_SELECTED as isize);
+        if i < 0 {
+            break;
+        }
+        v.push(i as usize);
+    }
+    v
+}
+
+unsafe fn lv_select(lv: HWND, row: usize) {
+    let mut it: LVITEMW = zeroed();
+    it.stateMask = LVIS_SELECTED;
+    it.state = LVIS_SELECTED;
+    send(lv, LVM_SETITEMSTATE, row, &it as *const _ as isize);
+}
+
+unsafe fn lv_param(lv: HWND, row: usize) -> isize {
+    let mut it: LVITEMW = zeroed();
+    it.mask = LVIF_PARAM;
+    it.iItem = row as i32;
+    send(lv, LVM_GETITEMW, 0, &mut it as *mut _ as isize);
+    it.lParam
+}
+
+unsafe fn lv_begin(lv: HWND) {
+    send(lv, WM_SETREDRAW, 0, 0);
+    send(lv, LVM_DELETEALLITEMS, 0, 0);
+}
+
+unsafe fn lv_end(lv: HWND) {
+    send(lv, WM_SETREDRAW, 1, 0);
+    InvalidateRect(lv, null(), 1);
+}
+
+// ---------- trạng thái ----------
+
+struct FileItem {
+    path: PathBuf,
+    source: Result<Source, String>,
+    tpl: Option<usize>,
+    result: Option<Result<JobResult, String>>,
+}
+
+#[derive(Clone, Copy)]
+struct Ui {
+    main: HWND,
+    title: HWND,
+    tpl_path: HWND,
+    tpl_dir: HWND,
+    tpl_reload: HWND,
+    tpl_lines: [HWND; 4],
+    add: HWND,
+    remove: HWND,
+    clear: HWND,
+    drop_hint: HWND,
+    lv_files: HWND,
+    tpl_for: HWND,
+    cb_tpl: HWND,
+    lbl_start: HWND,
+    start: HWND,
+    lbl_lanes: HWND,
+    lanes: HWND,
+    ud_lanes: HWND,
+    rb_fixed: HWND,
+    fixed: HWND,
+    ud_fixed: HWND,
+    fixed_unit: HWND,
+    rb_random: HWND,
+    rmin: HWND,
+    ud_rmin: HWND,
+    lbl_to: HWND,
+    rmax: HWND,
+    ud_rmax: HWND,
+    rand_unit: HWND,
+    reroll: HWND,
+    note: HWND,
+    doctor: HWND,
+    run: HWND,
+    tab: HWND,
+    lv_sched: HWND,
+    lv_res: HWND,
+    open_out: HWND,
+    open_rep: HWND,
+    open_dir: HWND,
+    res_hint: HWND,
+}
+
+struct State {
+    ui: Ui,
+    all: Vec<HWND>,
+    font: HFONT,
+    bold: HFONT,
+    big: HFONT,
+    dpi: u32,
+    tab: usize,
+    /// Khung các mục (toạ độ thật) + tiêu đề, vẽ trong WM_PAINT
+    sections: Vec<(RECT, &'static str)>,
+    tpl_dir: Option<PathBuf>,
+    templates: Vec<Template>,
+    tpl_errors: Vec<String>,
+    files: Vec<FileItem>,
+    doctors: Vec<String>,
+    seed: u64,
+}
+
+/// Mượn trạng thái; nếu đang được mượn (thông báo phát sinh trong lúc cập nhật) thì bỏ qua.
+fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
+    STATE.with(|s| s.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
+}
+
+impl State {
+    fn px(&self, v: i32) -> i32 {
+        (v as f32 * self.dpi as f32 / 96.0).round() as i32
+    }
+
+    unsafe fn make_fonts(&mut self) {
+        for f in [self.font, self.bold, self.big] {
+            if !f.is_null() {
+                DeleteObject(f);
+            }
+        }
+        let face = w("Segoe UI");
+        let mk = |size: i32, bold: bool| {
+            CreateFontW(
+                -size,
+                0,
+                0,
+                0,
+                if bold { FW_SEMIBOLD } else { FW_NORMAL } as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                OUT_DEFAULT_PRECIS as u32,
+                CLIP_DEFAULT_PRECIS as u32,
+                CLEARTYPE_QUALITY as u32,
+                (DEFAULT_PITCH | FF_DONTCARE) as u32,
+                face.as_ptr(),
+            )
+        };
+        self.font = mk(self.px(13), false);
+        self.bold = mk(self.px(13), true);
+        self.big = mk(self.px(20), true);
+        BOLD.with(|b| b.set(self.bold));
+        let u = self.ui;
+        for &h in &self.all {
+            let f = if h == u.title {
+                self.big
+            } else if h == u.run {
+                self.bold
+            } else {
+                self.font
+            };
+            send(h, WM_SETFONT, f as usize, 1);
+        }
+    }
+
+    // ----- dữ liệu -----
+
+    fn reload_templates(&mut self) {
+        self.templates.clear();
+        self.tpl_errors.clear();
+        match &self.tpl_dir {
+            Some(d) => {
+                let (t, e) = template::load_dir(d);
+                self.templates = t;
+                self.tpl_errors = e;
+                if self.templates.is_empty() {
+                    self.tpl_errors.push("Không có template nào trong thư mục này".into());
+                }
+            }
+            None => self.tpl_errors.push("Chưa tìm thấy thư mục template (đặt thư mục \"template v20\" cạnh file exe)".into()),
+        }
+        let paths: Vec<PathBuf> = self.files.drain(..).map(|f| f.path).collect();
+        for p in paths {
+            self.add_file(p);
+        }
+        unsafe {
+            self.refresh_templates_ui();
+            self.refresh_files_ui(&[]);
+        }
+    }
+
+    fn add_file(&mut self, p: PathBuf) {
+        if file_name(&p).starts_with("~$") || self.files.iter().any(|f| f.path == p) {
+            return;
+        }
+        let source = job::load_source(&p, &self.templates);
+        let tpl = source.as_ref().ok().and_then(|s| job::pick_template(s, &self.templates));
+        self.files.push(FileItem { path: p, source, tpl, result: None });
+    }
+
+    /// Thêm file; thư mục thì lấy các file .xlsx bên trong
+    fn add_paths(&mut self, paths: Vec<PathBuf>) {
+        for p in paths {
+            if p.is_dir() {
+                if let Ok(rd) = std::fs::read_dir(&p) {
+                    let mut v: Vec<PathBuf> = rd
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|ep| ep.extension().is_some_and(|x| x.eq_ignore_ascii_case("xlsx")))
+                        .collect();
+                    v.sort();
+                    for ep in v {
+                        self.add_file(ep);
+                    }
+                }
+            } else {
+                self.add_file(p);
+            }
+        }
+    }
+
+    unsafe fn options(&self) -> Result<Options, String> {
+        let u = &self.ui;
+        let start = NaiveTime::parse_from_str(get_text(u.start).trim(), "%H:%M")
+            .map_err(|_| "Giờ bắt đầu phải có dạng HH:mm, ví dụ 07:00".to_string())?;
+        let random = checked(u.rb_random);
+        let (a, b) = (read_int(u.rmin, 1, 240), read_int(u.rmax, 1, 240));
+        let di = send(u.doctor, CB_GETCURSEL, 0, 0);
+        Ok(Options {
+            start,
+            interval: if random { Interval::Random(a.min(b), a.max(b)) } else { Interval::Fixed(read_int(u.fixed, 1, 240)) },
+            lanes: read_int(u.lanes, 1, 50),
+            doctor: if di > 0 { self.doctors.get(di as usize - 1).cloned() } else { None },
+            seed: self.seed,
+        })
+    }
+
+    unsafe fn run_all(&mut self) {
+        let opt = match self.options() {
+            Ok(o) => o,
+            Err(e) => {
+                for f in &mut self.files {
+                    f.result = Some(Err(e.clone()));
+                }
+                return;
+            }
+        };
+        for f in &mut self.files {
+            f.result = match (&f.source, f.tpl) {
+                (Ok(s), Some(t)) => Some(job::run(s, &self.templates[t], &opt)),
+                (Ok(_), None) => Some(Err("Chưa chọn template".into())),
+                (Err(_), _) => None,
+            };
+        }
+    }
+
+    /// File kết quả đang chọn trong bảng kết quả (mặc định: file đầu tiên chạy thành công)
+    unsafe fn result_target(&self) -> Option<&JobResult> {
+        let ok = |i: usize| self.files.get(i).and_then(|f| f.result.as_ref()).and_then(|r| r.as_ref().ok());
+        if let Some(&row) = lv_selected(self.ui.lv_res).first() {
+            if let Some(r) = tag_file(lv_param(self.ui.lv_res, row)).and_then(ok) {
+                return Some(r);
+            }
+        }
+        (0..self.files.len()).find_map(ok)
+    }
+
+    // ----- cập nhật giao diện -----
+
+    unsafe fn refresh_templates_ui(&mut self) {
+        let u = self.ui;
+        set_text(u.tpl_path, &self.tpl_dir.as_ref().map(|d| win_path(d)).unwrap_or_else(|| "(chưa có)".into()));
+        let mut lines: Vec<(String, Option<u32>)> = self
+            .templates
+            .iter()
+            .map(|t| (format!("✔  {}  —  {}  ({} cột)", t.group.label(), t.file_name, t.columns.len()), None))
+            .collect();
+        lines.extend(self.tpl_errors.iter().map(|e| (format!("✖  {e}"), Some(RED))));
+        if lines.len() > u.tpl_lines.len() {
+            let rest: Vec<String> = lines.drain(u.tpl_lines.len() - 1..).map(|l| l.0).collect();
+            lines.push((rest.join("   "), Some(RED)));
+        }
+        for (i, &h) in u.tpl_lines.iter().enumerate() {
+            let (t, c) = lines.get(i).cloned().unwrap_or_default();
+            set_text(h, &t);
+            set_color(h, c);
+        }
+        // template cho từng file
+        send(u.cb_tpl, CB_RESETCONTENT, 0, 0);
+        for t in &self.templates {
+            send(u.cb_tpl, CB_ADDSTRING, 0, w(t.group.label()).as_ptr() as isize);
+        }
+        // bác sĩ: giữ lựa chọn cũ nếu còn
+        let cur = {
+            let i = send(u.doctor, CB_GETCURSEL, 0, 0);
+            if i > 0 { self.doctors.get(i as usize - 1).cloned() } else { None }
+        };
+        let docs: Vec<(String, String)> = self.templates.first().map(|t| t.doctors.clone()).unwrap_or_default();
+        self.doctors = docs.iter().map(|(_, n)| n.clone()).collect();
+        send(u.doctor, CB_RESETCONTENT, 0, 0);
+        send(u.doctor, CB_ADDSTRING, 0, w("(để trống / lấy theo file nguồn)").as_ptr() as isize);
+        for (id, n) in &docs {
+            send(u.doctor, CB_ADDSTRING, 0, w(&format!("{n}   (ID {id})")).as_ptr() as isize);
+        }
+        let sel = cur.and_then(|c| self.doctors.iter().position(|d| *d == c)).map(|i| i + 1).unwrap_or(0);
+        send(u.doctor, CB_SETCURSEL, sel, 0);
+    }
+
+    unsafe fn refresh_files_ui(&mut self, keep_sel: &[usize]) {
+        let lv = self.ui.lv_files;
+        lv_begin(lv);
+        for f in &self.files {
+            let name = file_name(&f.path);
+            match &f.source {
+                Ok(s) => {
+                    let t = f.tpl.map(|t| self.templates[t].group.label()).unwrap_or("(chưa chọn)");
+                    let c = if f.tpl.is_none() { Some(ORANGE) } else { None };
+                    lv_add(lv, &[name, s.sheet_name.clone(), s.rows.len().to_string(), t.into()], tag(c, false, None));
+                }
+                Err(e) => {
+                    lv_add(lv, &[name, e.clone(), String::new(), String::new()], tag(Some(RED), false, None));
+                }
+            }
+        }
+        for &i in keep_sel {
+            if i < self.files.len() {
+                lv_select(lv, i);
+            }
+        }
+        lv_end(lv);
+        self.update_tpl_combo();
+        self.refresh_schedule();
+        self.refresh_results();
+        self.update_enabled();
+    }
+
+    unsafe fn update_tpl_combo(&self) {
+        let u = &self.ui;
+        let sel: Vec<&FileItem> = lv_selected(u.lv_files)
+            .into_iter()
+            .filter_map(|i| self.files.get(i))
+            .filter(|f| f.source.is_ok())
+            .collect();
+        let cur = sel.first().and_then(|f| f.tpl).map(|t| t as isize).unwrap_or(-1);
+        send(u.cb_tpl, CB_SETCURSEL, cur as usize, 0);
+        enable(u.cb_tpl, !sel.is_empty());
+        enable(u.tpl_for, !sel.is_empty());
+    }
+
+    unsafe fn refresh_schedule(&self) {
+        let u = &self.ui;
+        let lv = u.lv_sched;
+        lv_begin(lv);
+        match self.options() {
+            Err(e) => {
+                set_text(u.note, &e);
+                set_color(u.note, Some(RED));
+            }
+            Ok(o) => {
+                set_text(u.note, "Thời gian kết thúc khám = giờ khám + thời lượng ca đó.");
+                set_color(u.note, Some(GRAY));
+                let five_pm = NaiveTime::from_hms_opt(17, 0, 0).unwrap();
+                let hm = |t: Option<chrono::NaiveDateTime>| t.map(|t| t.format("%H:%M").to_string()).unwrap_or("-".into());
+                for f in &self.files {
+                    let Ok(s) = &f.source else { continue };
+                    let Some(vc) = s.codes.iter().position(|c| c == "NGAY_VAO") else { continue };
+                    let dates: Vec<_> = s.rows.iter().map(|r| convert::parse_date(r.get(vc)).map(|d| d.0)).collect();
+                    let (_, days) = convert::schedule(&dates, &o);
+                    let name = file_name(&f.path);
+                    for d in days {
+                        let (note, c) = if d.moved_in > 0 {
+                            (format!("gồm {} hồ sơ dời từ ngày trước (vượt 23:59)", d.moved_in), Some(ORANGE))
+                        } else if d.last_end.is_some_and(|t| t.time() > five_pm) {
+                            ("kết thúc sau 17:00".to_string(), Some(ORANGE))
+                        } else {
+                            (String::new(), None)
+                        };
+                        let cells = [
+                            name.clone(),
+                            d.date.format("%d/%m/%Y").to_string(),
+                            d.count.to_string(),
+                            hm(d.first_start),
+                            hm(d.last_end),
+                            note,
+                        ];
+                        lv_add(lv, &cells, tag(c, false, None));
+                    }
+                    let bad = dates.iter().filter(|d| d.is_none()).count();
+                    if bad > 0 {
+                        let cells = [name.clone(), "-".into(), bad.to_string(), "".into(), "".into(), "hồ sơ thiếu/sai ngày khám".into()];
+                        lv_add(lv, &cells, tag(Some(RED), false, None));
+                    }
+                }
+            }
+        }
+        lv_end(lv);
+    }
+
+    unsafe fn refresh_results(&self) {
+        let lv = self.ui.lv_res;
+        lv_begin(lv);
+        for (i, f) in self.files.iter().enumerate() {
+            let Some(res) = &f.result else { continue };
+            let name = file_name(&f.path);
+            match res {
+                Err(e) => {
+                    lv_add(lv, &[name, "✖ Lỗi".into(), String::new(), e.clone(), String::new()], tag(Some(RED), true, Some(i)));
+                }
+                Ok(r) => {
+                    let nw = r.count(Level::CanhBao);
+                    let msg = format!("→ {}   ({} hồ sơ, {} cảnh báo)", file_name(&r.out_file), r.output.rows.len(), nw);
+                    lv_add(lv, &[name, "✔ Xong".into(), String::new(), msg, String::new()], tag(Some(GREEN), true, Some(i)));
+                    for (l, fld, m, n) in report::summarize(&r.output.issues) {
+                        let c = matches!(l, Level::CanhBao).then_some(ORANGE);
+                        lv_add(lv, &[String::new(), l.label().into(), fld.to_string(), m.to_string(), n.to_string()], tag(c, false, Some(i)));
+                    }
+                }
+            }
+        }
+        lv_end(lv);
+    }
+
+    unsafe fn update_enabled(&self) {
+        let u = &self.ui;
+        let random = checked(u.rb_random);
+        for h in [u.fixed, u.ud_fixed, u.fixed_unit] {
+            enable(h, !random);
+        }
+        for h in [u.rmin, u.ud_rmin, u.lbl_to, u.rmax, u.ud_rmax, u.rand_unit, u.reroll] {
+            enable(h, random);
+        }
+        let can_run = self.options().is_ok() && self.files.iter().any(|f| f.source.is_ok() && f.tpl.is_some());
+        enable(u.run, can_run);
+        enable(u.remove, !lv_selected(u.lv_files).is_empty());
+        enable(u.clear, !self.files.is_empty());
+        let has = self.result_target().is_some();
+        for h in [u.open_out, u.open_rep, u.open_dir] {
+            enable(h, has);
+        }
+    }
+
+    unsafe fn show_tab(&self) {
+        let u = &self.ui;
+        show(u.lv_sched, self.tab == 0);
+        for h in [u.lv_res, u.open_out, u.open_rep, u.open_dir, u.res_hint] {
+            show(h, self.tab == 1);
+        }
+    }
+
+    // ----- bố cục (đơn vị DIP, nhân theo DPI) -----
+
+    unsafe fn layout(&mut self) {
+        let u = &self.ui;
+        let mut rc: RECT = zeroed();
+        GetClientRect(u.main, &mut rc);
+        let s = self.dpi as f32 / 96.0;
+        let cw = (rc.right as f32 / s) as i32;
+        let ch = (rc.bottom as f32 / s) as i32;
+        let put = |h: HWND, x: i32, y: i32, ww: i32, hh: i32| {
+            MoveWindow(h, self.px(x), self.px(y), self.px(ww.max(0)), self.px(hh.max(0)), 1);
+        };
+        let mut secs: Vec<(RECT, &'static str)> = Vec::new();
+        let mut sec = |x: i32, y: i32, ww: i32, hh: i32, t: &'static str| {
+            let r = RECT { left: self.px(x), top: self.px(y), right: self.px(x + ww), bottom: self.px(y + hh) };
+            secs.push((r, t));
+        };
+
+        put(u.title, M, 8, cw - 2 * M, 32);
+        let top = 48;
+
+        // --- cột trái ---
+        let lx = M;
+        let ix = lx + 12; // lề trong group
+        let iw = LEFT_W - 24;
+
+        // 1. Template
+        let g1h = 160;
+        sec(lx, top, LEFT_W, g1h, "1. Thư mục template");
+        let y = top + 34;
+        put(u.tpl_dir, ix + iw - 196, y, 116, 28);
+        put(u.tpl_reload, ix + iw - 74, y, 74, 28);
+        put(u.tpl_path, ix, y, iw - 204, 28);
+        for (i, &h) in u.tpl_lines.iter().enumerate() {
+            put(h, ix, y + 34 + i as i32 * 22, iw, 22);
+        }
+
+        // 3. Giờ khám
+        let y3 = top + g1h + 8;
+        let g3h = 168;
+        sec(lx, y3, LEFT_W, g3h, "3. Giờ khám  (NGAY_VAO = giờ + ngày khám trong file nguồn)");
+        let y = y3 + 34;
+        put(u.lbl_start, ix, y, 150, 26);
+        put(u.start, ix + 150, y, 64, 26);
+        put(u.lbl_lanes, ix + 240, y, 160, 26);
+        put(u.lanes, ix + 400, y, 46, 26);
+        put(u.ud_lanes, ix + 446, y, 20, 26);
+        let y = y + 32;
+        put(u.rb_fixed, ix, y, 140, 26);
+        put(u.fixed, ix + 150, y, 46, 26);
+        put(u.ud_fixed, ix + 196, y, 20, 26);
+        put(u.fixed_unit, ix + 222, y, 70, 26);
+        let y = y + 32;
+        put(u.rb_random, ix, y, 140, 26);
+        put(u.rmin, ix + 150, y, 46, 26);
+        put(u.ud_rmin, ix + 196, y, 20, 26);
+        put(u.lbl_to, ix + 222, y, 34, 26);
+        put(u.rmax, ix + 256, y, 46, 26);
+        put(u.ud_rmax, ix + 302, y, 20, 26);
+        put(u.rand_unit, ix + 328, y, 60, 26);
+        put(u.reroll, ix + iw - 80, y, 80, 28);
+        put(u.note, ix, y + 34, iw, 22);
+
+        // 4. Bác sĩ
+        let y4 = y3 + g3h + 8;
+        let g4h = 74;
+        sec(lx, y4, LEFT_W, g4h, "4. Bác sĩ kết luận");
+        put(u.doctor, ix, y4 + 36, iw, 300);
+
+        // Nút chạy
+        let y5 = y4 + g4h + 10;
+        put(u.run, lx, y5, LEFT_W, 40);
+        let top_h = y5 + 40 - top;
+
+        // --- cột phải: 2. File nguồn ---
+        let rx = lx + LEFT_W + M;
+        let rw = cw - rx - M;
+        sec(rx, top, rw, top_h, "2. File Excel nguồn");
+        let rix = rx + 12;
+        let riw = rw - 24;
+        let y = top + 34;
+        put(u.add, rix, y, 100, 28);
+        put(u.remove, rix + 106, y, 118, 28);
+        put(u.clear, rix + 230, y, 70, 28);
+        put(u.drop_hint, rix + 310, y, riw - 310, 28);
+        let lv_y = y + 36;
+        let bottom = top + top_h - 12;
+        put(u.lv_files, rix, lv_y, riw, bottom - 34 - lv_y);
+        put(u.tpl_for, rix, bottom - 27, 190, 26);
+        put(u.cb_tpl, rix + 190, bottom - 28, 230, 300);
+        lv_cols(u.lv_files, &[0.42, 0.2, 0.12, 0.26], self.dpi);
+
+        // --- dưới: tab ---
+        let ty = top + top_h + 10;
+        put(u.tab, M, ty, cw - 2 * M, ch - ty - M);
+        let mut tr: RECT = zeroed();
+        GetWindowRect(u.tab, &mut tr);
+        MapWindowPoints(null_mut(), u.main, &mut tr as *mut RECT as *mut POINT, 2);
+        send(u.tab, TCM_ADJUSTRECT, 0, &mut tr as *mut _ as isize);
+        let (x0, y0, x1, y1) = (tr.left + self.px(4), tr.top + self.px(4), tr.right - self.px(4), tr.bottom - self.px(4));
+        MoveWindow(u.lv_sched, x0, y0, x1 - x0, y1 - y0, 1);
+        let bh = self.px(28);
+        let mut bx = x0;
+        for (h, bw) in [(u.open_out, 130), (u.open_rep, 130), (u.open_dir, 110)] {
+            MoveWindow(h, bx, y0, self.px(bw), bh, 1);
+            bx += self.px(bw + 6);
+        }
+        MoveWindow(u.res_hint, bx + self.px(6), y0, (x1 - bx - self.px(6)).max(0), bh, 1);
+        let ly = y0 + bh + self.px(6);
+        MoveWindow(u.lv_res, x0, ly, x1 - x0, y1 - ly, 1);
+        lv_cols(u.lv_sched, &[0.32, 0.12, 0.1, 0.09, 0.09, 0.28], self.dpi);
+        lv_cols(u.lv_res, &[0.24, 0.1, 0.14, 0.44, 0.08], self.dpi);
+        self.sections = secs;
+        // vẽ lại nền + khung của cửa sổ chính (các control con tự vẽ lại khi MoveWindow)
+        InvalidateRect(self.ui.main, null(), 1);
+    }
+
+    /// Vẽ khung bo góc + tiêu đề cho từng mục. Tự vẽ thay cho BS_GROUPBOX vì groupbox
+    /// không xoá nền bên trong: khi đổi DPI (kéo sang màn hình khác) chữ cũ bị đọng lại.
+    unsafe fn paint(&self, hdc: HDC) {
+        let pen = CreatePen(PS_SOLID, self.px(1).max(1), rgb(208, 213, 221));
+        let old_pen = SelectObject(hdc, pen);
+        let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        let old_font = SelectObject(hdc, self.bold);
+        SetBkMode(hdc, TRANSPARENT as _);
+        SetTextColor(hdc, ACCENT);
+        let rad = self.px(10);
+        for (r, t) in &self.sections {
+            RoundRect(hdc, r.left, r.top, r.right, r.bottom, rad, rad);
+            let mut tr = RECT { left: r.left + self.px(12), top: r.top + self.px(6), right: r.right - self.px(12), bottom: r.top + self.px(30) };
+            let tw = w(t);
+            DrawTextW(hdc, tw.as_ptr(), -1, &mut tr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        }
+        SelectObject(hdc, old_font);
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        DeleteObject(pen);
+    }
+}
+
+// ---------- hộp thoại ----------
+
+unsafe extern "system" fn bff_cb(h: HWND, msg: u32, _lp: LPARAM, data: LPARAM) -> i32 {
+    if msg == BFFM_INITIALIZED && data != 0 {
+        send(h, BFFM_SETSELECTIONW, 1, data);
+    }
+    0
+}
+
+unsafe fn pick_folder(owner: HWND, init: Option<PathBuf>) -> Option<PathBuf> {
+    let init_w = init.map(|p| w(&win_path(&p)));
+    let title = w("Chọn thư mục chứa các file template V20");
+    let mut disp = [0u16; 260];
+    let mut bi: BROWSEINFOW = zeroed();
+    bi.hwndOwner = owner;
+    bi.pszDisplayName = disp.as_mut_ptr();
+    bi.lpszTitle = title.as_ptr();
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    bi.lpfn = Some(bff_cb);
+    bi.lParam = init_w.as_ref().map(|v| v.as_ptr() as isize).unwrap_or(0);
+    let pidl = SHBrowseForFolderW(&bi);
+    if pidl.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 1024];
+    let ok = SHGetPathFromIDListW(pidl, buf.as_mut_ptr());
+    CoTaskMemFree(pidl as *const _);
+    if ok == 0 {
+        return None;
+    }
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    Some(PathBuf::from(OsString::from_wide(&buf[..n])))
+}
+
+unsafe fn pick_files(owner: HWND) -> Option<Vec<PathBuf>> {
+    let mut buf = vec![0u16; 1 << 16];
+    let filter: Vec<u16> = "Excel (*.xlsx; *.xlsm; *.xls)\0*.xlsx;*.xlsm;*.xls\0Tất cả file\0*.*\0\0".encode_utf16().collect();
+    let title = w("Chọn file Excel nguồn");
+    let mut of: OPENFILENAMEW = zeroed();
+    of.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+    of.hwndOwner = owner;
+    of.lpstrFilter = filter.as_ptr();
+    of.lpstrFile = buf.as_mut_ptr();
+    of.nMaxFile = buf.len() as u32;
+    of.lpstrTitle = title.as_ptr();
+    of.Flags = OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+    if GetOpenFileNameW(&mut of) == 0 {
+        return None;
+    }
+    // một file: "đường dẫn\0\0"; nhiều file: "thư mục\0file1\0file2\0\0"
+    let parts: Vec<OsString> = buf.split(|&c| c == 0).take_while(|s| !s.is_empty()).map(OsString::from_wide).collect();
+    match parts.len() {
+        0 => None,
+        1 => Some(vec![PathBuf::from(&parts[0])]),
+        _ => Some(parts[1..].iter().map(|f| Path::new(&parts[0]).join(f)).collect()),
+    }
+}
+
+// ---------- xử lý thông điệp ----------
+
+fn loword(v: usize) -> u16 {
+    (v & 0xFFFF) as u16
+}
+fn hiword(v: usize) -> u16 {
+    ((v >> 16) & 0xFFFF) as u16
+}
+
+unsafe fn on_command(h: HWND, id: u16, code: u32) {
+    match id {
+        ID_TPL_DIR if code == BN_CLICKED => {
+            let init = with_state(|st| st.tpl_dir.clone()).flatten();
+            if let Some(d) = pick_folder(h, init) {
+                with_state(|st| {
+                    st.tpl_dir = Some(d);
+                    st.reload_templates();
+                });
+            }
+        }
+        ID_TPL_RELOAD if code == BN_CLICKED => {
+            with_state(|st| st.reload_templates());
+        }
+        ID_ADD if code == BN_CLICKED => {
+            if let Some(ps) = pick_files(h) {
+                with_state(|st| {
+                    st.add_paths(ps);
+                    st.refresh_files_ui(&[]);
+                });
+            }
+        }
+        ID_REMOVE if code == BN_CLICKED => {
+            with_state(|st| {
+                let mut sel = lv_selected(st.ui.lv_files);
+                sel.sort_unstable_by(|a, b| b.cmp(a));
+                for i in sel {
+                    if i < st.files.len() {
+                        st.files.remove(i);
+                    }
+                }
+                st.refresh_files_ui(&[]);
+            });
+        }
+        ID_CLEAR if code == BN_CLICKED => {
+            with_state(|st| {
+                st.files.clear();
+                st.refresh_files_ui(&[]);
+            });
+        }
+        ID_CB_TPL if code == CBN_SELCHANGE => {
+            with_state(|st| {
+                let t = send(st.ui.cb_tpl, CB_GETCURSEL, 0, 0);
+                if t < 0 {
+                    return;
+                }
+                let sel = lv_selected(st.ui.lv_files);
+                for &i in &sel {
+                    if let Some(f) = st.files.get_mut(i) {
+                        if f.source.is_ok() {
+                            f.tpl = Some(t as usize);
+                            f.result = None;
+                        }
+                    }
+                }
+                st.refresh_files_ui(&sel);
+            });
+        }
+        ID_START | ID_LANES | ID_FIXED | ID_RMIN | ID_RMAX if code == EN_CHANGE => {
+            with_state(|st| {
+                st.refresh_schedule();
+                st.update_enabled();
+            });
+        }
+        ID_RB_FIXED | ID_RB_RANDOM if code == BN_CLICKED => {
+            with_state(|st| {
+                set_check(st.ui.rb_fixed, id == ID_RB_FIXED);
+                set_check(st.ui.rb_random, id == ID_RB_RANDOM);
+                st.refresh_schedule();
+                st.update_enabled();
+            });
+        }
+        ID_REROLL if code == BN_CLICKED => {
+            with_state(|st| {
+                st.seed = fastrand::u64(..);
+                st.refresh_schedule();
+            });
+        }
+        ID_RUN if code == BN_CLICKED => {
+            let old = SetCursor(LoadCursorW(null_mut(), IDC_WAIT));
+            with_state(|st| {
+                st.run_all();
+                st.refresh_results();
+                st.tab = 1;
+                send(st.ui.tab, TCM_SETCURSEL, 1, 0);
+                st.show_tab();
+                st.update_enabled();
+            });
+            SetCursor(old);
+        }
+        ID_OPEN_OUT | ID_OPEN_REP | ID_OPEN_DIR if code == BN_CLICKED => {
+            with_state(|st| {
+                if let Some(r) = st.result_target() {
+                    match id {
+                        ID_OPEN_OUT => open_path(&r.out_file),
+                        ID_OPEN_REP => open_path(&r.report_file),
+                        _ => reveal(&r.out_file),
+                    }
+                }
+            });
+        }
+        _ => {}
+    }
+}
+
+unsafe fn on_notify(lp: LPARAM) -> LRESULT {
+    let hdr = &*(lp as *const NMHDR);
+    let id = hdr.idFrom as u16;
+    match hdr.code {
+        NM_CUSTOMDRAW if matches!(id, ID_LV_FILES | ID_LV_SCHED | ID_LV_RES) => {
+            let cd = &mut *(lp as *mut NMLVCUSTOMDRAW);
+            match cd.nmcd.dwDrawStage {
+                CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as LRESULT,
+                CDDS_ITEMPREPAINT => {
+                    let p = cd.nmcd.lItemlParam as u64;
+                    if p & 1 << 24 != 0 {
+                        cd.clrText = (p & 0xFF_FFFF) as u32;
+                    }
+                    if p & 1 << 25 != 0 {
+                        SelectObject(cd.nmcd.hdc, BOLD.with(|b| b.get()));
+                    }
+                    CDRF_NEWFONT as LRESULT
+                }
+                _ => CDRF_DODEFAULT as LRESULT,
+            }
+        }
+        LVN_ITEMCHANGED => {
+            with_state(|st| {
+                if id == ID_LV_FILES {
+                    st.update_tpl_combo();
+                }
+                st.update_enabled();
+            });
+            0
+        }
+        TCN_SELCHANGE if id == ID_TAB => {
+            with_state(|st| {
+                st.tab = send(st.ui.tab, TCM_GETCURSEL, 0, 0).max(0) as usize;
+                st.show_tab();
+            });
+            0
+        }
+        _ => 0,
+    }
+}
+
+unsafe fn is_edit(h: HWND) -> bool {
+    let mut buf = [0u16; 16];
+    let n = GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32);
+    String::from_utf16_lossy(&buf[..n.max(0) as usize]).eq_ignore_ascii_case("edit")
+}
+
+unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_SIZE => {
+            with_state(|st| st.layout());
+            0
+        }
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = zeroed();
+            let hdc = BeginPaint(h, &mut ps);
+            with_state(|st| st.paint(hdc));
+            EndPaint(h, &ps);
+            0
+        }
+        WM_GETMINMAXINFO => {
+            let dpi = GetDpiForWindow(h).max(96) as i32;
+            let mmi = &mut *(lp as *mut MINMAXINFO);
+            mmi.ptMinTrackSize = POINT { x: 940 * dpi / 96, y: 700 * dpi / 96 };
+            0
+        }
+        WM_DPICHANGED => {
+            let dpi = hiword(wp) as u32;
+            with_state(|st| {
+                st.dpi = dpi;
+                st.make_fonts();
+            });
+            let r = &*(lp as *const RECT);
+            SetWindowPos(h, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            // nếu kích thước không đổi thì WM_SIZE không tới: tự bố trí lại rồi vẽ lại toàn bộ
+            with_state(|st| st.layout());
+            RedrawWindow(h, null(), null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
+            0
+        }
+        WM_CTLCOLORSTATIC => {
+            let ctl = lp as HWND;
+            if is_edit(ctl) {
+                return DefWindowProcW(h, msg, wp, lp);
+            }
+            let hdc = wp as HDC;
+            let c = COLORS.with(|m| m.borrow().get(&(ctl as usize)).copied());
+            SetTextColor(hdc, c.unwrap_or(GetSysColor(COLOR_WINDOWTEXT)));
+            SetBkColor(hdc, GetSysColor(COLOR_WINDOW));
+            GetSysColorBrush(COLOR_WINDOW) as LRESULT
+        }
+        WM_COMMAND => {
+            if lp != 0 {
+                on_command(h, loword(wp), hiword(wp) as u32);
+            }
+            0
+        }
+        WM_NOTIFY => on_notify(lp),
+        WM_DROPFILES => {
+            let hd = wp as HDROP;
+            let n = DragQueryFileW(hd, u32::MAX, null_mut(), 0);
+            let mut paths = Vec::new();
+            for i in 0..n {
+                let len = DragQueryFileW(hd, i, null_mut(), 0);
+                let mut buf = vec![0u16; len as usize + 1];
+                DragQueryFileW(hd, i, buf.as_mut_ptr(), len + 1);
+                paths.push(PathBuf::from(OsString::from_wide(&buf[..len as usize])));
+            }
+            DragFinish(hd);
+            with_state(|st| {
+                st.add_paths(paths);
+                st.refresh_files_ui(&[]);
+            });
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(h, msg, wp, lp),
+    }
+}
+
+// ---------- tạo cửa sổ ----------
+
+struct Maker {
+    parent: HWND,
+    hinst: HINSTANCE,
+    all: Vec<HWND>,
+}
+
+impl Maker {
+    unsafe fn ctl(&mut self, class: &str, text: &str, style: u32, ex: u32, id: u16) -> HWND {
+        let h = CreateWindowExW(
+            ex,
+            w(class).as_ptr(),
+            w(text).as_ptr(),
+            WS_CHILD | WS_VISIBLE | style,
+            0,
+            0,
+            0,
+            0,
+            self.parent,
+            id as usize as HMENU,
+            self.hinst,
+            null(),
+        );
+        self.all.push(h);
+        h
+    }
+    unsafe fn label(&mut self, text: &str) -> HWND {
+        self.ctl("STATIC", text, SS_NOPREFIX | SS_CENTERIMAGE | SS_ENDELLIPSIS, 0, 0)
+    }
+    unsafe fn button(&mut self, text: &str, id: u16) -> HWND {
+        self.ctl("BUTTON", text, BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, id)
+    }
+    unsafe fn edit(&mut self, text: &str, id: u16, number: bool) -> HWND {
+        let st = WS_TABSTOP | ES_AUTOHSCROLL as u32 | if number { ES_NUMBER as u32 | ES_CENTER as u32 } else { ES_CENTER as u32 };
+        self.ctl("EDIT", text, st, WS_EX_CLIENTEDGE, id)
+    }
+    unsafe fn spin(&mut self, buddy: HWND, lo: i32, hi: i32, val: i32) -> HWND {
+        let h = self.ctl("msctls_updown32", "", UDS_SETBUDDYINT | UDS_ARROWKEYS | UDS_NOTHOUSANDS, 0, 0);
+        send(h, UDM_SETBUDDY, buddy as usize, 0);
+        send(h, UDM_SETRANGE32, lo as usize, hi as isize);
+        send(h, UDM_SETPOS32, 0, val as isize);
+        h
+    }
+    unsafe fn combo(&mut self, id: u16) -> HWND {
+        self.ctl("COMBOBOX", "", CBS_DROPDOWNLIST as u32 | WS_VSCROLL | WS_TABSTOP, 0, id)
+    }
+    unsafe fn list(&mut self, id: u16, cols: &[(&str, bool)], single: bool) -> HWND {
+        let mut st = LVS_REPORT | LVS_SHOWSELALWAYS | WS_TABSTOP | WS_CLIPSIBLINGS;
+        if single {
+            st |= LVS_SINGLESEL;
+        }
+        let h = self.ctl("SysListView32", "", st, WS_EX_CLIENTEDGE, id);
+        lv_setup(h, cols);
+        h
+    }
+}
+
+pub fn run() -> Result<(), String> {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        let icc = INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_UPDOWN_CLASS | ICC_STANDARD_CLASSES,
+        };
+        InitCommonControlsEx(&icc);
+
+        let hinst = GetModuleHandleW(null());
+        let cls = w("KskImportV20");
+        let mut wc: WNDCLASSEXW = zeroed();
+        wc.cbSize = size_of::<WNDCLASSEXW>() as u32;
+        wc.lpfnWndProc = Some(wndproc);
+        wc.hInstance = hinst;
+        wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
+        wc.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
+        wc.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
+        wc.lpszClassName = cls.as_ptr();
+        if RegisterClassExW(&wc) == 0 {
+            return Err("Không đăng ký được lớp cửa sổ".into());
+        }
+        let main = CreateWindowExW(
+            WS_EX_CONTROLPARENT,
+            cls.as_ptr(),
+            w("KSK import V20").as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            800,
+            600,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null(),
+        );
+        if main.is_null() {
+            return Err("Không tạo được cửa sổ".into());
+        }
+        DragAcceptFiles(main, 1);
+
+        let mut mk = Maker { parent: main, hinst, all: Vec::new() };
+        // tab tạo trước rồi đẩy xuống đáy z-order để không che các ô bên trong
+        let tab = mk.ctl("SysTabControl32", "", WS_CLIPSIBLINGS | WS_TABSTOP, 0, ID_TAB);
+
+        let title = mk.label("Chuyển file Excel khám sức khoẻ sang template import V20");
+        set_color(title, Some(ACCENT));
+
+        let tpl_path = mk.ctl("STATIC", "", SS_NOPREFIX | SS_CENTERIMAGE | SS_PATHELLIPSIS, 0, 0);
+        let tpl_dir = mk.button("Chọn thư mục...", ID_TPL_DIR);
+        let tpl_reload = mk.button("Tải lại", ID_TPL_RELOAD);
+        let tpl_lines = [mk.label(""), mk.label(""), mk.label(""), mk.label("")];
+
+        let lbl_start = mk.label("Giờ bắt đầu mỗi ngày:");
+        let start = mk.edit("07:00", ID_START, false);
+        let lbl_lanes = mk.label("Số bàn khám song song:");
+        let lanes = mk.edit("1", ID_LANES, true);
+        let ud_lanes = mk.spin(lanes, 1, 50, 1);
+        let rb_fixed = mk.ctl("BUTTON", "Cố định", BS_RADIOBUTTON as u32 | WS_TABSTOP, 0, ID_RB_FIXED);
+        let fixed = mk.edit("4", ID_FIXED, true);
+        let ud_fixed = mk.spin(fixed, 1, 240, 4);
+        let fixed_unit = mk.label("phút/ca");
+        let rb_random = mk.ctl("BUTTON", "Ngẫu nhiên từ", BS_RADIOBUTTON as u32 | WS_TABSTOP, 0, ID_RB_RANDOM);
+        let rmin = mk.edit("3", ID_RMIN, true);
+        let ud_rmin = mk.spin(rmin, 1, 240, 3);
+        let lbl_to = mk.label("đến");
+        let rmax = mk.edit("5", ID_RMAX, true);
+        let ud_rmax = mk.spin(rmax, 1, 240, 5);
+        let rand_unit = mk.label("phút/ca");
+        let reroll = mk.button("Xếp lại", ID_REROLL);
+        let note = mk.label("");
+        set_check(rb_random, true);
+
+        let doctor = mk.combo(ID_DOCTOR);
+        let run = mk.button("▶   Chuyển đổi", ID_RUN);
+
+        let add = mk.button("Chọn file...", ID_ADD);
+        let remove = mk.button("Bỏ file đã chọn", ID_REMOVE);
+        let clear = mk.button("Xoá hết", ID_CLEAR);
+        let drop_hint = mk.label("hoặc kéo thả file / thư mục vào cửa sổ này");
+        set_color(drop_hint, Some(GRAY));
+        let lv_files = mk.list(ID_LV_FILES, &[("File", false), ("Sheet", false), ("Số hồ sơ", true), ("Template", false)], false);
+        let tpl_for = mk.label("Template cho file đang chọn:");
+        let cb_tpl = mk.combo(ID_CB_TPL);
+
+        let lv_sched = mk.list(
+            ID_LV_SCHED,
+            &[("File", false), ("Ngày khám", false), ("Số hồ sơ", true), ("Bắt đầu", true), ("Kết thúc", true), ("Ghi chú", false)],
+            true,
+        );
+        let open_out = mk.button("Mở file kết quả", ID_OPEN_OUT);
+        let open_rep = mk.button("Mở file báo lỗi", ID_OPEN_REP);
+        let open_dir = mk.button("Mở thư mục", ID_OPEN_DIR);
+        let res_hint = mk.label("Chọn một dòng của file cần mở (mặc định: file đầu tiên)");
+        set_color(res_hint, Some(GRAY));
+        let lv_res = mk.list(ID_LV_RES, &[("File", false), ("Mức", false), ("Trường", false), ("Nội dung", false), ("Số dòng", true)], true);
+
+        for (i, name) in ["Lịch khám dự kiến", "Kết quả chuyển đổi"].iter().enumerate() {
+            let mut t = w(name);
+            let mut it: TCITEMW = zeroed();
+            it.mask = TCIF_TEXT;
+            it.pszText = t.as_mut_ptr();
+            send(tab, TCM_INSERTITEMW, i, &it as *const _ as isize);
+        }
+        SetWindowPos(tab, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+
+        let ui = Ui {
+            main,
+            title,
+            tpl_path,
+            tpl_dir,
+            tpl_reload,
+            tpl_lines,
+            add,
+            remove,
+            clear,
+            drop_hint,
+            lv_files,
+            tpl_for,
+            cb_tpl,
+            lbl_start,
+            start,
+            lbl_lanes,
+            lanes,
+            ud_lanes,
+            rb_fixed,
+            fixed,
+            ud_fixed,
+            fixed_unit,
+            rb_random,
+            rmin,
+            ud_rmin,
+            lbl_to,
+            rmax,
+            ud_rmax,
+            rand_unit,
+            reroll,
+            note,
+            doctor,
+            run,
+            tab,
+            lv_sched,
+            lv_res,
+            open_out,
+            open_rep,
+            open_dir,
+            res_hint,
+        };
+        let dpi = GetDpiForWindow(main).max(96);
+        STATE.with(|s| {
+            *s.borrow_mut() = Some(State {
+                ui,
+                all: mk.all,
+                font: null_mut(),
+                bold: null_mut(),
+                big: null_mut(),
+                dpi,
+                tab: 0,
+                sections: Vec::new(),
+                tpl_dir: job::default_template_dir(),
+                templates: Vec::new(),
+                tpl_errors: Vec::new(),
+                files: Vec::new(),
+                doctors: Vec::new(),
+                seed: fastrand::u64(..),
+            })
+        });
+        // file truyền qua dòng lệnh (hoặc kéo thả lên icon exe) được nạp sẵn
+        let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).filter(|p| p.exists()).collect();
+        with_state(|st| {
+            st.make_fonts();
+            st.reload_templates();
+            st.add_paths(args);
+            st.refresh_files_ui(&[]);
+            st.show_tab();
+        });
+
+        // kích thước ban đầu: 1120 x 800 DIP, không vượt vùng làm việc của màn hình, đặt giữa
+        let mut r = RECT { left: 0, top: 0, right: 1120 * dpi as i32 / 96, bottom: 800 * dpi as i32 / 96 };
+        AdjustWindowRectExForDpi(&mut r, WS_OVERLAPPEDWINDOW, 0, WS_EX_CONTROLPARENT, dpi);
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(MonitorFromWindow(main, MONITOR_DEFAULTTONEAREST), &mut mi);
+        let wa = mi.rcWork;
+        let ww = (r.right - r.left).min(wa.right - wa.left);
+        let wh = (r.bottom - r.top).min(wa.bottom - wa.top);
+        SetWindowPos(
+            main,
+            null_mut(),
+            wa.left + (wa.right - wa.left - ww) / 2,
+            wa.top + (wa.bottom - wa.top - wh) / 2,
+            ww,
+            wh,
+            SWP_NOZORDER,
+        );
+        with_state(|st| st.layout());
+        ShowWindow(main, SW_SHOW);
+        UpdateWindow(main);
+
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if IsDialogMessageW(main, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        Ok(())
+    }
+}
