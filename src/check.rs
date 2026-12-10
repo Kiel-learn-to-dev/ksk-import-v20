@@ -25,6 +25,8 @@ pub struct Issue {
     pub msg: String,
     /// giá trị đúng để sửa tự động (nếu có)
     pub fix: Option<String>,
+    /// (chỉ số dòng dữ liệu, cột template); None với lỗi cấu trúc
+    pub at: Option<(usize, usize)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -38,6 +40,8 @@ pub struct CheckResult {
     pub warnings: usize,
     /// không còn Lỗi nào: có thể import
     pub ready: bool,
+    /// giá trị từng dòng theo cột template, đã chuẩn hoá ở mức ô (B, G, E, D2)
+    pub values: Vec<Vec<String>>,
 }
 
 /// File báo lỗi kiểm tra: `<tên>_kiemtra.xlsx` cạnh file import.
@@ -106,11 +110,12 @@ pub fn check(file: &ImportFile, templates: &[Template], lanes: u32) -> CheckResu
             value: String::new(),
             msg: p.msg.clone(),
             fix: None,
+            at: None,
         });
     }
     let stop = file.problems.iter().any(|p| matches!(p.rule, "A1" | "A2"));
     if let (Some(ti), false) = (file.template, stop) {
-        rows(file, &templates[ti], lanes, &mut res.issues);
+        res.values = rows(file, &templates[ti], lanes, &mut res.issues);
     }
     res.errors = res.issues.iter().filter(|i| i.level == Level::Loi).count();
     res.warnings = res.issues.iter().filter(|i| i.level == Level::CanhBao).count();
@@ -118,11 +123,12 @@ pub fn check(file: &ImportFile, templates: &[Template], lanes: u32) -> CheckResu
     res
 }
 
-fn rows(file: &ImportFile, tpl: &Template, lanes: u32, issues: &mut Vec<Issue>) {
+fn rows(file: &ImportFile, tpl: &Template, lanes: u32, issues: &mut Vec<Issue>) -> Vec<Vec<String>> {
     let cref = |tc: usize, r: usize| file.col_of[tc].map(|fc| format!("{}{r}", col_letter(fc))).unwrap_or_default();
     let mut values: Vec<Vec<String>> = Vec::with_capacity(file.rows.len());
     let mut found: Vec<(usize, usize, Issue)> = Vec::new(); // (dòng, cột template, vấn đề)
-    let push = |found: &mut Vec<(usize, usize, Issue)>, r: usize, f: validate::Found| {
+    let push = |found: &mut Vec<(usize, usize, Issue)>, ri: usize, f: validate::Found| {
+        let r = file.rows[ri].excel_row;
         let issue = Issue {
             cell: cref(f.col, r),
             excel_row: r,
@@ -132,12 +138,12 @@ fn rows(file: &ImportFile, tpl: &Template, lanes: u32, issues: &mut Vec<Issue>) 
             value: f.value,
             msg: f.msg,
             fix: f.fix,
+            at: Some((ri, f.col)),
         };
         found.push((r, f.col, issue));
     };
 
-    for row in &file.rows {
-        let r = row.excel_row;
+    for (r, row) in file.rows.iter().enumerate() {
         let cells = file.in_template_order(row);
         let mut out = vec![String::new(); tpl.columns.len()];
         for col in &tpl.columns {
@@ -202,15 +208,17 @@ fn rows(file: &ImportFile, tpl: &Template, lanes: u32, issues: &mut Vec<Issue>) 
             value: d.value.clone(),
             msg: format!("CCCD trùng với dòng {}", others.join(", ")),
             fix: None,
+            at: Some((d.row, d.col)),
         };
         found.push((r, d.col, issue));
     }
     for (i, f) in validate::overlaps(tpl, &values, lanes) {
-        push(&mut found, file.rows[i].excel_row, f);
+        push(&mut found, i, f);
     }
 
     found.sort_by_key(|(r, c, _)| (*r, file.col_of[*c].unwrap_or(usize::MAX)));
     issues.extend(found.into_iter().map(|(_, _, i)| i));
+    values
 }
 
 #[cfg(test)]
@@ -325,7 +333,7 @@ mod tests {
     #[test]
     fn g1_extra_spaces_are_reported_at_their_cell() {
         let r = hand_file("g1", |ws| {
-            ws.write_string(3, idx("HO_TEN") as u16, " NGUYỄN  VĂN A").unwrap();
+            ws.write_string(3, idx("HO_TEN") as u16, "NGUYỄN VĂN A ").unwrap();
         });
         let g1 = hits(&r, "G1");
         assert_eq!(g1.len(), 1, "{:?}", r.issues);

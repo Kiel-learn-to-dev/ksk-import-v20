@@ -158,7 +158,12 @@ pub fn read(path: &Path, templates: &[Template]) -> Result<ImportFile, String> {
         }
         let mut cells = vec![Cell { text: String::new(), kind: CellKind::Empty, formula: false }; width.max(sc + row.len())];
         for (j, d) in row.iter().enumerate() {
-            cells[sc + j] = Cell { text: data_to_string(d), kind: kind_of(d), formula: false };
+            // giữ nguyên chữ (kể cả khoảng trắng đầu/cuối) để luật G1 thấy được
+            let text = match d {
+                Data::String(s) => s.clone(),
+                _ => data_to_string(d),
+            };
+            cells[sc + j] = Cell { text, kind: kind_of(d), formula: false };
         }
         if let Some(fr) = &formulas {
             let (fsr, fsc) = fr.start().map(|(r, c)| (r as usize, c as usize)).unwrap_or((0, 0));

@@ -10,7 +10,7 @@
 - [x] T7 Luật kiểu ô (B) + vệ sinh (G) + kiểm tra toàn file
 - [x] T8 --check CLI + file báo lỗi kiểm tra
 - [ ] Mốc: Kiểm tra file
-- [ ] T9 Sửa tự động -> _sach.xlsx
+- [x] T9 Sửa tự động -> _sach.xlsx
 - [ ] T10 Xếp giờ (dồn lịch / chỉ lấp)
 - [ ] T11 Chia lô 500 + --fix CLI
 - [ ] T12 Tự kiểm lại sau chuyển đổi

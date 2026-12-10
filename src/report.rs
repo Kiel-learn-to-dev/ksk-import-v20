@@ -2,6 +2,7 @@
 
 use crate::check::CheckResult;
 use crate::convert::{Issue, Level, Output};
+use crate::fix::Change;
 use crate::import_file::ImportFile;
 use crate::validate;
 use crate::source::Source;
@@ -154,7 +155,8 @@ pub fn summarize_check(res: &CheckResult) -> Vec<(&'static str, Level, &'static 
 }
 
 /// File báo lỗi kiểm tra file import: sheet Tóm tắt (theo luật) và Chi tiết (theo ô).
-pub fn write_check(path: &Path, file: &ImportFile, tpl: Option<&Template>, res: &CheckResult) -> Result<(), String> {
+/// `changes` (khi đã sửa tự động): thêm sheet "Đã sửa" (ô, trường, cũ -> mới, luật).
+pub fn write_check(path: &Path, file: &ImportFile, tpl: Option<&Template>, res: &CheckResult, changes: Option<&[Change]>) -> Result<(), String> {
     let mut wb = Workbook::new();
     let bold = Format::new().set_bold().set_background_color(Color::RGB(0xD9E1F2)).set_border(FormatBorder::Thin);
     let orange = Format::new().set_font_color(Color::RGB(0xB45F06));
@@ -225,6 +227,26 @@ pub fn write_check(path: &Path, file: &ImportFile, tpl: Option<&Template>, res: 
         e(ws.autofilter(0, 0, res.issues.len() as u32, 7))?;
     }
     e(ws.set_freeze_panes(1, 0))?;
+
+    if let Some(changes) = changes {
+        let ws = wb.add_worksheet();
+        e(ws.set_name("Đã sửa"))?;
+        for (c, h) in ["Ô", "Trường", "Giá trị cũ", "Giá trị mới", "Luật"].iter().enumerate() {
+            e(ws.write_string_with_format(0, c as u16, *h, &bold))?;
+        }
+        for (i, ch) in changes.iter().enumerate() {
+            let r = i as u32 + 1;
+            e(ws.write_string(r, 0, &ch.cell))?;
+            e(ws.write_string(r, 1, &ch.field))?;
+            e(ws.write_string(r, 2, &ch.old))?;
+            e(ws.write_string(r, 3, &ch.new))?;
+            e(ws.write_string(r, 4, &ch.rules))?;
+        }
+        for (c, w) in [8, 26, 35, 35, 14].iter().enumerate() {
+            e(ws.set_column_width(c as u16, *w))?;
+        }
+        e(ws.set_freeze_panes(1, 0))?;
+    }
 
     wb.save(path).map_err(|e| format!("Không ghi được file báo lỗi {} (đang mở trong Excel?): {e}", path.display()))
 }

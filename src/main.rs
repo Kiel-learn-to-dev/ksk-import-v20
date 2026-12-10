@@ -3,6 +3,7 @@
 mod check;
 mod convert;
 mod fields;
+mod fix;
 mod gui;
 mod import_file;
 mod job;
@@ -24,6 +25,7 @@ use std::path::PathBuf;
 fn cli(args: &[String]) -> Result<i32, String> {
     let mut src: Option<PathBuf> = None;
     let mut check_only = false;
+    let mut fix_mode = false;
     let mut dir = job::default_template_dir();
     let mut opt = Options {
         start: NaiveTime::from_hms_opt(7, 0, 0).unwrap(),
@@ -38,6 +40,7 @@ fn cli(args: &[String]) -> Result<i32, String> {
         match a.as_str() {
             "--cli" => {}
             "--check" => check_only = true,
+            "--fix" => fix_mode = true,
             "--template-dir" => dir = Some(PathBuf::from(val()?)),
             "--start" => opt.start = NaiveTime::parse_from_str(&val()?, "%H:%M").map_err(|e| e.to_string())?,
             "--fixed" => opt.interval = Interval::Fixed(val()?.parse().map_err(|_| "sai --fixed")?),
@@ -61,8 +64,8 @@ fn cli(args: &[String]) -> Result<i32, String> {
         println!("Template {} [{}]: {} cột, {} cột có danh mục, {} tỉnh, {} xã, {} bác sĩ", t.file_name, t.group.label(), t.columns.len(), nl, t.provinces.len(), t.wards.len(), t.doctors.len());
     }
     let src_path = src.ok_or("Thiếu file nguồn")?;
-    if check_only {
-        return run_check(&src_path, &tpls, opt.lanes);
+    if check_only || fix_mode {
+        return run_check(&src_path, &tpls, opt.lanes, fix_mode);
     }
     let src = job::load_source(&src_path, &tpls)?;
     println!("Nguồn: sheet {}, {} dòng", src.sheet_name, src.rows.len());
@@ -82,20 +85,36 @@ fn cli(args: &[String]) -> Result<i32, String> {
 }
 
 /// `--check`: kiểm tra file import, in kết luận + tóm tắt, ghi `<tên>_kiemtra.xlsx`.
-fn run_check(path: &std::path::Path, tpls: &[template::Template], lanes: u32) -> Result<i32, String> {
-    let f = import_file::read(path, tpls)?;
-    let res = check::check(&f, tpls, lanes);
-    let tpl = res.template.map(|i| &tpls[i]);
-    println!("Kiểm tra: {} (sheet {})", path.display(), f.sheet_name);
-    println!("Template: {}", tpl.map(|t| t.file_name.as_str()).unwrap_or("(không nhận ra)"));
-    println!("Số dòng dữ liệu: {}", res.rows);
-    println!("Lỗi (chặn import): {}", res.errors);
-    println!("Cảnh báo: {}", res.warnings);
-    for (id, l, desc, n, fx) in report::summarize_check(&res) {
-        println!("  [{}] {id} {desc}: {n} ô ({fx} sửa tự động được)", l.label());
+/// `--fix`: sửa tự động sang `<tên>_sach.xlsx`, báo lỗi của file đã sửa kèm sheet "Đã sửa".
+fn run_check(path: &std::path::Path, tpls: &[template::Template], lanes: u32, fix_mode: bool) -> Result<i32, String> {
+    let print = |path: &std::path::Path, f: &import_file::ImportFile, res: &check::CheckResult| {
+        let tpl = res.template.map(|i| &tpls[i]);
+        println!("Kiểm tra: {} (sheet {})", path.display(), f.sheet_name);
+        println!("Template: {}", tpl.map(|t| t.file_name.as_str()).unwrap_or("(không nhận ra)"));
+        println!("Số dòng dữ liệu: {}", res.rows);
+        println!("Lỗi (chặn import): {}", res.errors);
+        println!("Cảnh báo: {}", res.warnings);
+        for (id, l, desc, n, fx) in report::summarize_check(res) {
+            println!("  [{}] {id} {desc}: {n} ô ({fx} sửa tự động được)", l.label());
+        }
+    };
+    let mut f = import_file::read(path, tpls)?;
+    let mut res = check::check(&f, tpls, lanes);
+    print(path, &f, &res);
+    let mut changes = None;
+    let mut path = path.to_path_buf();
+    if fix_mode {
+        let r = fix::fix(&f, tpls, &res, lanes)?;
+        println!("\nĐã sửa {} ô -> {}", r.changes.len(), r.out_file.display());
+        f = import_file::read(&r.out_file, tpls)?;
+        res = r.after;
+        path = r.out_file;
+        changes = Some(r.changes);
+        print(&path, &f, &res);
     }
-    let rep = check::report_path(path);
-    report::write_check(&rep, &f, tpl, &res)?;
+    let tpl = res.template.map(|i| &tpls[i]);
+    let rep = check::report_path(&path);
+    report::write_check(&rep, &f, tpl, &res, changes.as_deref())?;
     println!("Báo lỗi: {}", rep.display());
     println!("{}", if res.ready { "KẾT LUẬN: SẴN SÀNG IMPORT" } else { "KẾT LUẬN: CHƯA IMPORT ĐƯỢC - còn lỗi" });
     Ok(if res.ready { 0 } else { 2 })
@@ -139,6 +158,25 @@ mod tests {
         let mut wb = open_workbook_auto(&rep.0).unwrap();
         let detail = wb.worksheet_range("Chi tiết").unwrap();
         (code, detail.height() - 1)
+    }
+
+    #[test]
+    fn fix_writes_clean_file_and_change_log_and_exits_0_when_all_fixed() {
+        let t = tpl(template::Group::Tu6Den18);
+        let mut row = valid_row();
+        row[t.col_by_code("HO_TEN").unwrap().idx] = "nguyễn văn a".into(); // E3
+        row[t.col_by_code("GIOI_TINH").unwrap().idx] = "nam".into(); // D2
+        let tmp = Tmp::new("cli_fix");
+        writer::write(t, &[row], &tmp.0).unwrap();
+        let mut a = args(&tmp.0);
+        a.insert(1, "--fix".into());
+        let code = cli(&a).unwrap();
+        let clean = Tmp(fix::clean_path(&tmp.0));
+        let rep = Tmp(check::report_path(&clean.0));
+        assert_eq!(code, 0);
+        let mut wb = open_workbook_auto(&rep.0).unwrap();
+        assert_eq!(wb.worksheet_range("Đã sửa").unwrap().height() - 1, 2);
+        assert_eq!(wb.worksheet_range("Chi tiết").unwrap().height() - 1, 0);
     }
 
     #[test]

@@ -219,7 +219,7 @@ Hàm luật nhận dữ liệu **theo cột của template**, nên dùng lại �
 
 ### Giai đoạn 3: Sửa tự động, xếp giờ, chia lô
 
-#### Task 9: Sửa tự động → `_sach.xlsx`
+#### Task 9: Sửa tự động → `_sach.xlsx` ✔
 **Mô tả:** module `fix.rs` áp dụng mọi luật có cờ sửa tự động (B, D2, E1–E3, E5, E6, F1, F2, G1), ghi nhật ký thay đổi (ô, giá trị cũ → mới), ghi file bằng `writer::write` rồi kiểm tra lại.
 
 **Tiêu chí nghiệm thu:**
