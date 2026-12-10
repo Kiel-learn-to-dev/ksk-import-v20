@@ -270,7 +270,7 @@ Ghi lại `NGAY_VAO` và `THOI_GIAN_KET_THUC_KHAM`; vượt 23:59 thì dời san
 
 ### Giai đoạn 4: Giao diện
 
-#### Task 13: GUI – trang "Kiểm tra & sửa file import"
+#### Task 13: GUI – trang "Kiểm tra & sửa file import" ✔
 **Mô tả:**
 - Thanh chọn trang: "Chuyển đổi" / "Kiểm tra & sửa".
 - Kéo thả file vào; bảng file (template, số dòng, kết luận xanh/đỏ); bảng lỗi theo ô, lọc theo mức; nút xuất báo lỗi và mở file.

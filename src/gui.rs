@@ -2,6 +2,7 @@
 #![allow(unsafe_op_in_unsafe_fn, clippy::missing_safety_doc)]
 
 use crate::convert::{self, Interval, Level, Options};
+use crate::gui_check::{self, CheckItem, Filter, Tone};
 use crate::job::{self, JobResult};
 use crate::report;
 use crate::source::Source;
@@ -51,6 +52,19 @@ const ID_LV_RES: u16 = 503;
 const ID_OPEN_OUT: u16 = 504;
 const ID_OPEN_REP: u16 = 505;
 const ID_OPEN_DIR: u16 = 506;
+const ID_PAGE: u16 = 601;
+const ID_CHK_ADD: u16 = 611;
+const ID_CHK_REMOVE: u16 = 612;
+const ID_CHK_CLEAR: u16 = 613;
+const ID_LV_CHK_FILES: u16 = 614;
+const ID_CHK_FILTER: u16 = 615;
+const ID_CHK_EXPORT: u16 = 616;
+const ID_CHK_OPEN: u16 = 617;
+const ID_CHK_DIR: u16 = 618;
+const ID_LV_CHK_ISSUES: u16 = 619;
+
+const TITLE_CONVERT: &str = "Chuyển file Excel khám sức khoẻ sang template import V20";
+const TITLE_CHECK: &str = "Kiểm tra file import V20 trước khi đưa lên hệ thống";
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     r as u32 | (g as u32) << 8 | (b as u32) << 16
@@ -313,6 +327,50 @@ struct Ui {
     open_rep: HWND,
     open_dir: HWND,
     res_hint: HWND,
+    // trang "Kiểm tra & sửa"
+    page_tab: HWND,
+    chk_add: HWND,
+    chk_remove: HWND,
+    chk_clear: HWND,
+    chk_hint: HWND,
+    lv_chk_files: HWND,
+    chk_filter_lbl: HWND,
+    chk_filter: HWND,
+    chk_export: HWND,
+    chk_open: HWND,
+    chk_dir: HWND,
+    chk_status: HWND,
+    lv_chk_issues: HWND,
+}
+
+impl Ui {
+    /// Control của trang chuyển đổi (trừ 2 bảng trong tab, ẩn hiện theo tab)
+    fn convert_page(&self) -> Vec<HWND> {
+        let mut v = vec![
+            self.tpl_path, self.tpl_dir, self.tpl_reload, self.add, self.remove, self.clear, self.drop_hint, self.lv_files, self.tpl_for,
+            self.cb_tpl, self.lbl_start, self.start, self.lbl_lanes, self.lanes, self.ud_lanes, self.rb_fixed, self.fixed, self.ud_fixed,
+            self.fixed_unit, self.rb_random, self.rmin, self.ud_rmin, self.lbl_to, self.rmax, self.ud_rmax, self.rand_unit, self.reroll,
+            self.note, self.doctor, self.run, self.tab,
+        ];
+        v.extend(self.tpl_lines);
+        v
+    }
+    fn check_page(&self) -> Vec<HWND> {
+        vec![
+            self.chk_add, self.chk_remove, self.chk_clear, self.chk_hint, self.lv_chk_files, self.chk_filter_lbl, self.chk_filter,
+            self.chk_export, self.chk_open, self.chk_dir, self.chk_status, self.lv_chk_issues,
+        ]
+    }
+}
+
+fn tone_color(t: Tone) -> Option<u32> {
+    match t {
+        Tone::Normal => None,
+        Tone::Red => Some(RED),
+        Tone::Orange => Some(ORANGE),
+        Tone::Green => Some(GREEN),
+        Tone::Gray => Some(GRAY),
+    }
 }
 
 struct State {
@@ -331,6 +389,9 @@ struct State {
     files: Vec<FileItem>,
     doctors: Vec<String>,
     seed: u64,
+    /// 0 = chuyển đổi, 1 = kiểm tra & sửa
+    page: usize,
+    checks: Vec<CheckItem>,
 }
 
 /// Mượn trạng thái; nếu đang được mượn (thông báo phát sinh trong lúc cập nhật) thì bỏ qua.
@@ -485,6 +546,108 @@ impl State {
             }
         }
         (0..self.files.len()).find_map(ok)
+    }
+
+    // ----- trang kiểm tra -----
+
+    /// Thêm file import để kiểm tra; thư mục thì lấy các file .xlsx bên trong (bỏ file báo lỗi của app)
+    unsafe fn add_check_paths(&mut self, paths: Vec<PathBuf>) {
+        let mut list = Vec::new();
+        for p in paths {
+            if p.is_dir() {
+                if let Ok(rd) = std::fs::read_dir(&p) {
+                    let mut v: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|ep| ep.extension().is_some_and(|x| x.eq_ignore_ascii_case("xlsx"))).collect();
+                    v.sort();
+                    list.extend(v);
+                }
+            } else {
+                list.push(p);
+            }
+        }
+        let lanes = read_int(self.ui.lanes, 1, 50);
+        for p in list {
+            let n = file_name(&p);
+            if n.starts_with("~$") || n.ends_with("_kiemtra.xlsx") || n.ends_with("_baoloi.xlsx") {
+                continue;
+            }
+            // file đã có thì kiểm tra lại (có thể vừa được sửa)
+            let item = gui_check::check_path(&p, &self.templates, lanes);
+            match self.checks.iter_mut().find(|c| c.path == p) {
+                Some(c) => *c = item,
+                None => self.checks.push(item),
+            }
+        }
+    }
+
+    unsafe fn refresh_checks_ui(&self, sel: Option<usize>) {
+        let lv = self.ui.lv_chk_files;
+        lv_begin(lv);
+        for (i, c) in self.checks.iter().enumerate() {
+            let (cells, tone, bold) = gui_check::file_row(c, &self.templates);
+            lv_add(lv, &cells, tag(tone_color(tone), bold, Some(i)));
+        }
+        if let Some(i) = sel.filter(|&i| i < self.checks.len()).or(if self.checks.is_empty() { None } else { Some(0) }) {
+            lv_select(lv, i);
+        }
+        lv_end(lv);
+        self.refresh_check_issues();
+    }
+
+    unsafe fn check_target(&self) -> Option<&CheckItem> {
+        let i = lv_selected(self.ui.lv_chk_files).first().copied().unwrap_or(0);
+        self.checks.get(i)
+    }
+
+    unsafe fn refresh_check_issues(&self) {
+        let u = &self.ui;
+        let filter = match send(u.chk_filter, CB_GETCURSEL, 0, 0) {
+            1 => Filter::Errors,
+            2 => Filter::Warnings,
+            _ => Filter::All,
+        };
+        let lv = u.lv_chk_issues;
+        lv_begin(lv);
+        let target = self.check_target();
+        if let Some(c) = target {
+            for (cells, tone, bold) in gui_check::issue_rows(c, filter) {
+                lv_add(lv, &cells, tag(tone_color(tone), bold, None));
+            }
+        }
+        lv_end(lv);
+        let (status, color) = match target {
+            None => ("Kéo thả file import (.xlsx) vào cửa sổ, hoặc bấm \"Chọn file...\"".to_string(), GRAY),
+            Some(c) => {
+                let (cells, tone, _) = gui_check::file_row(c, &self.templates);
+                (format!("{}:  {}", cells[0], cells[5]), tone_color(tone).unwrap_or(GRAY))
+            }
+        };
+        set_text(u.chk_status, &status);
+        set_color(u.chk_status, Some(color));
+        let has = target.is_some();
+        enable(u.chk_export, target.is_some_and(|c| c.result.is_ok()));
+        for h in [u.chk_open, u.chk_dir] {
+            enable(h, has);
+        }
+        enable(u.chk_remove, has);
+        enable(u.chk_clear, !self.checks.is_empty());
+    }
+
+    unsafe fn show_page(&self) {
+        let u = &self.ui;
+        for h in u.convert_page() {
+            show(h, self.page == 0);
+        }
+        for h in u.check_page() {
+            show(h, self.page == 1);
+        }
+        set_text(u.title, if self.page == 0 { TITLE_CONVERT } else { TITLE_CHECK });
+        if self.page == 0 {
+            self.show_tab();
+        } else {
+            for h in [u.lv_sched, u.lv_res, u.open_out, u.open_rep, u.open_dir, u.res_hint] {
+                show(h, false);
+            }
+        }
     }
 
     // ----- cập nhật giao diện -----
@@ -693,8 +856,16 @@ impl State {
             secs.push((r, t));
         };
 
-        put(u.title, M, 8, cw - 2 * M, 32);
+        let pw = 330;
+        put(u.title, M, 8, cw - 3 * M - pw, 32);
+        put(u.page_tab, cw - M - pw, 10, pw, 30);
         let top = 48;
+        if self.page == 1 {
+            self.layout_check(cw, ch, top, &mut secs);
+            self.sections = secs;
+            InvalidateRect(self.ui.main, null(), 1);
+            return;
+        }
 
         // --- cột trái ---
         let lx = M;
@@ -790,6 +961,41 @@ impl State {
         self.sections = secs;
         // vẽ lại nền + khung của cửa sổ chính (các control con tự vẽ lại khi MoveWindow)
         InvalidateRect(self.ui.main, null(), 1);
+    }
+
+    /// Bố cục trang kiểm tra (đơn vị DIP).
+    unsafe fn layout_check(&self, cw: i32, ch: i32, top: i32, secs: &mut Vec<(RECT, &'static str)>) {
+        let u = &self.ui;
+        let put = |h: HWND, x: i32, y: i32, ww: i32, hh: i32| {
+            MoveWindow(h, self.px(x), self.px(y), self.px(ww.max(0)), self.px(hh.max(0)), 1);
+        };
+        let mut sec = |x: i32, y: i32, ww: i32, hh: i32, t: &'static str| {
+            secs.push((RECT { left: self.px(x), top: self.px(y), right: self.px(x + ww), bottom: self.px(y + hh) }, t));
+        };
+        let (x, w) = (M, cw - 2 * M);
+        let (ix, iw) = (x + 12, w - 24);
+        // file
+        let h1 = ((ch - top) / 3).clamp(170, 260);
+        sec(x, top, w, h1, "1. File import cần kiểm tra");
+        let y = top + 34;
+        put(u.chk_add, ix, y, 100, 28);
+        put(u.chk_remove, ix + 106, y, 118, 28);
+        put(u.chk_clear, ix + 230, y, 70, 28);
+        put(u.chk_hint, ix + 310, y, iw - 310, 28);
+        put(u.lv_chk_files, ix, y + 36, iw, top + h1 - 12 - (y + 36));
+        lv_cols(u.lv_chk_files, &[0.34, 0.16, 0.08, 0.08, 0.09, 0.25], self.dpi);
+        // lỗi
+        let y2 = top + h1 + 8;
+        sec(x, y2, w, ch - M - y2, "2. Lỗi và cảnh báo theo ô (file đang chọn)");
+        let y = y2 + 34;
+        put(u.chk_filter_lbl, ix, y, 40, 28);
+        put(u.chk_filter, ix + 42, y, 150, 300);
+        put(u.chk_export, ix + 204, y, 120, 28);
+        put(u.chk_open, ix + 330, y, 90, 28);
+        put(u.chk_dir, ix + 426, y, 100, 28);
+        put(u.chk_status, ix + 536, y, iw - 536, 28);
+        put(u.lv_chk_issues, ix, y + 36, iw, ch - M - 12 - (y + 36));
+        lv_cols(u.lv_chk_issues, &[0.07, 0.08, 0.05, 0.17, 0.16, 0.33, 0.14], self.dpi);
     }
 
     /// Vẽ khung bo góc + tiêu đề cho từng mục. Tự vẽ thay cho BS_GROUPBOX vì groupbox
@@ -972,6 +1178,62 @@ unsafe fn on_command(h: HWND, id: u16, code: u32) {
             });
             SetCursor(old);
         }
+        ID_CHK_ADD if code == BN_CLICKED => {
+            if let Some(ps) = pick_files(h) {
+                let old = SetCursor(LoadCursorW(null_mut(), IDC_WAIT));
+                with_state(|st| {
+                    let n = st.checks.len();
+                    st.add_check_paths(ps);
+                    st.refresh_checks_ui(Some(n));
+                });
+                SetCursor(old);
+            }
+        }
+        ID_CHK_REMOVE if code == BN_CLICKED => {
+            with_state(|st| {
+                if let Some(&i) = lv_selected(st.ui.lv_chk_files).first() {
+                    if i < st.checks.len() {
+                        st.checks.remove(i);
+                    }
+                }
+                st.refresh_checks_ui(None);
+            });
+        }
+        ID_CHK_CLEAR if code == BN_CLICKED => {
+            with_state(|st| {
+                st.checks.clear();
+                st.refresh_checks_ui(None);
+            });
+        }
+        ID_CHK_FILTER if code == CBN_SELCHANGE => {
+            with_state(|st| st.refresh_check_issues());
+        }
+        ID_CHK_EXPORT | ID_CHK_OPEN | ID_CHK_DIR if code == BN_CLICKED => {
+            let msg = with_state(|st| {
+                let c = st.check_target()?;
+                match id {
+                    ID_CHK_EXPORT => match gui_check::export_report(c, &st.templates) {
+                        Ok(p) => {
+                            open_path(&p);
+                            None
+                        }
+                        Err(e) => Some(e),
+                    },
+                    ID_CHK_OPEN => {
+                        open_path(&c.path);
+                        None
+                    }
+                    _ => {
+                        reveal(&c.path);
+                        None
+                    }
+                }
+            })
+            .flatten();
+            if let Some(e) = msg {
+                MessageBoxW(h, w(&e).as_ptr(), w("Không xuất được báo lỗi").as_ptr(), MB_OK | MB_ICONWARNING);
+            }
+        }
         ID_OPEN_OUT | ID_OPEN_REP | ID_OPEN_DIR if code == BN_CLICKED => {
             with_state(|st| {
                 if let Some(r) = st.result_target() {
@@ -991,7 +1253,7 @@ unsafe fn on_notify(lp: LPARAM) -> LRESULT {
     let hdr = &*(lp as *const NMHDR);
     let id = hdr.idFrom as u16;
     match hdr.code {
-        NM_CUSTOMDRAW if matches!(id, ID_LV_FILES | ID_LV_SCHED | ID_LV_RES) => {
+        NM_CUSTOMDRAW if matches!(id, ID_LV_FILES | ID_LV_SCHED | ID_LV_RES | ID_LV_CHK_FILES | ID_LV_CHK_ISSUES) => {
             let cd = &mut *(lp as *mut NMLVCUSTOMDRAW);
             match cd.nmcd.dwDrawStage {
                 CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as LRESULT,
@@ -1008,12 +1270,27 @@ unsafe fn on_notify(lp: LPARAM) -> LRESULT {
                 _ => CDRF_DODEFAULT as LRESULT,
             }
         }
+        LVN_ITEMCHANGED if id == ID_LV_CHK_FILES => {
+            let nm = &*(lp as *const NMLISTVIEW);
+            if nm.uNewState & LVIS_SELECTED != 0 && nm.uOldState & LVIS_SELECTED == 0 {
+                with_state(|st| st.refresh_check_issues());
+            }
+            0
+        }
         LVN_ITEMCHANGED => {
             with_state(|st| {
                 if id == ID_LV_FILES {
                     st.update_tpl_combo();
                 }
                 st.update_enabled();
+            });
+            0
+        }
+        TCN_SELCHANGE if id == ID_PAGE => {
+            with_state(|st| {
+                st.page = send(st.ui.page_tab, TCM_GETCURSEL, 0, 0).max(0) as usize;
+                st.show_page();
+                st.layout();
             });
             0
         }
@@ -1095,10 +1372,18 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 paths.push(PathBuf::from(OsString::from_wide(&buf[..len as usize])));
             }
             DragFinish(hd);
+            let old = SetCursor(LoadCursorW(null_mut(), IDC_WAIT));
             with_state(|st| {
-                st.add_paths(paths);
-                st.refresh_files_ui(&[]);
+                if st.page == 1 {
+                    let n = st.checks.len();
+                    st.add_check_paths(paths);
+                    st.refresh_checks_ui(Some(n));
+                } else {
+                    st.add_paths(paths);
+                    st.refresh_files_ui(&[]);
+                }
             });
+            SetCursor(old);
             0
         }
         WM_DESTROY => {
@@ -1265,6 +1550,41 @@ pub fn run() -> Result<(), String> {
         set_color(res_hint, Some(GRAY));
         let lv_res = mk.list(ID_LV_RES, &[("File", false), ("Mức", false), ("Trường", false), ("Nội dung", false), ("Số dòng", true)], true);
 
+        // trang kiểm tra
+        let page_tab = mk.ctl("SysTabControl32", "", TCS_BUTTONS | TCS_FLATBUTTONS | WS_TABSTOP, 0, ID_PAGE);
+        for (i, name) in ["Chuyển đổi", "Kiểm tra && sửa file import"].iter().enumerate() {
+            let mut t = w(name);
+            let mut it: TCITEMW = zeroed();
+            it.mask = TCIF_TEXT;
+            it.pszText = t.as_mut_ptr();
+            send(page_tab, TCM_INSERTITEMW, i, &it as *const _ as isize);
+        }
+        let chk_add = mk.button("Chọn file...", ID_CHK_ADD);
+        let chk_remove = mk.button("Bỏ file đã chọn", ID_CHK_REMOVE);
+        let chk_clear = mk.button("Xoá hết", ID_CHK_CLEAR);
+        let chk_hint = mk.label("hoặc kéo thả file import (.xlsx) / thư mục vào cửa sổ này");
+        set_color(chk_hint, Some(GRAY));
+        let lv_chk_files = mk.list(
+            ID_LV_CHK_FILES,
+            &[("File", false), ("Template", false), ("Số dòng", true), ("Lỗi", true), ("Cảnh báo", true), ("Kết luận", false)],
+            true,
+        );
+        let chk_filter_lbl = mk.label("Xem:");
+        let chk_filter = mk.combo(ID_CHK_FILTER);
+        for s in ["Tất cả", "Chỉ Lỗi (chặn import)", "Chỉ Cảnh báo"] {
+            send(chk_filter, CB_ADDSTRING, 0, w(s).as_ptr() as isize);
+        }
+        send(chk_filter, CB_SETCURSEL, 0, 0);
+        let chk_export = mk.button("Xuất báo lỗi", ID_CHK_EXPORT);
+        let chk_open = mk.button("Mở file", ID_CHK_OPEN);
+        let chk_dir = mk.button("Mở thư mục", ID_CHK_DIR);
+        let chk_status = mk.label("");
+        let lv_chk_issues = mk.list(
+            ID_LV_CHK_ISSUES,
+            &[("Ô", false), ("Mức", false), ("Luật", false), ("Trường", false), ("Giá trị", false), ("Nội dung", false), ("Sửa tự động", false)],
+            true,
+        );
+
         for (i, name) in ["Lịch khám dự kiến", "Kết quả chuyển đổi"].iter().enumerate() {
             let mut t = w(name);
             let mut it: TCITEMW = zeroed();
@@ -1315,6 +1635,19 @@ pub fn run() -> Result<(), String> {
             open_rep,
             open_dir,
             res_hint,
+            page_tab,
+            chk_add,
+            chk_remove,
+            chk_clear,
+            chk_hint,
+            lv_chk_files,
+            chk_filter_lbl,
+            chk_filter,
+            chk_export,
+            chk_open,
+            chk_dir,
+            chk_status,
+            lv_chk_issues,
         };
         let dpi = GetDpiForWindow(main).max(96);
         STATE.with(|s| {
@@ -1333,6 +1666,8 @@ pub fn run() -> Result<(), String> {
                 files: Vec::new(),
                 doctors: Vec::new(),
                 seed: fastrand::u64(..),
+                page: 0,
+                checks: Vec::new(),
             })
         });
         // file truyền qua dòng lệnh (hoặc kéo thả lên icon exe) được nạp sẵn
@@ -1340,9 +1675,18 @@ pub fn run() -> Result<(), String> {
         with_state(|st| {
             st.make_fonts();
             st.reload_templates();
-            st.add_paths(args);
+            // file đã đúng dạng import V20 -> trang kiểm tra; còn lại -> trang chuyển đổi
+            let (imports, sources): (Vec<PathBuf>, Vec<PathBuf>) =
+                args.into_iter().partition(|p| p.is_file() && gui_check::is_import_file(p, &st.templates));
+            st.add_paths(sources);
+            st.add_check_paths(imports);
             st.refresh_files_ui(&[]);
-            st.show_tab();
+            st.refresh_checks_ui(None);
+            if !st.checks.is_empty() && st.files.is_empty() {
+                st.page = 1;
+                send(st.ui.page_tab, TCM_SETCURSEL, 1, 0);
+            }
+            st.show_page();
         });
 
         // kích thước ban đầu: 1120 x 800 DIP, không vượt vùng làm việc của màn hình, đặt giữa

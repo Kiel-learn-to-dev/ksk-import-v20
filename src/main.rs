@@ -5,6 +5,7 @@ mod convert;
 mod fields;
 mod fix;
 mod gui;
+mod gui_check;
 mod import_file;
 mod job;
 mod normalize;
