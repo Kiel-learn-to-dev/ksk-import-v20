@@ -428,7 +428,8 @@ pub fn convert(src: &Source, tpl: &Template, opt: &Options) -> Output {
                 continue;
             }
             let (v, found) = validate::cell(col, raw);
-            for f in found {
+            // giá trị sửa được đã chuẩn hoá theo template: chỉ báo những gì phải sửa tay
+            for f in found.into_iter().filter(|f| !f.fixed) {
                 push(&mut issues, f.rule, Some(f.col), &f.field, &f.value, f.msg);
             }
             out[t] = v;

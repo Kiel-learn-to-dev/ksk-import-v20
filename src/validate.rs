@@ -1,16 +1,17 @@
 //! Bộ luật kiểm tra dữ liệu theo cột của template.
 //! Dùng chung cho chuyển đổi (convert) và kiểm tra file import.
 
-use crate::convert::{age_at, parse_date, Level};
+use crate::convert::{age_at, parse_date, Level, DT_FMT};
+use crate::fields::{kind, Kind};
 use crate::normalize::{is_digits, nfc_lower};
 use crate::template::{Column, Group, Template};
 use chrono::NaiveDate;
+use regex::Regex;
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 pub const D_FMT: &str = "%d/%m/%Y";
 
-/// Cột họ tên phải in hoa
-const UPPER_FIELDS: &[&str] = &["HO_TEN", "NGUOI_GIAM_HO", "HO_TEN_NGUOI_DI_CUNG"];
 
 /// Một luật kiểm tra: mã, mức, có sửa tự động được không, mô tả.
 /// Mức của mỗi luật chỉ khai báo ở đây (xem tasks/plan.md, mục "Danh mục luật").
@@ -85,6 +86,8 @@ pub struct Found {
     pub field: String,
     pub value: String,
     pub msg: String,
+    /// true = giá trị đã được chuẩn hoá theo template (sửa tự động); false = phải sửa tay
+    pub fixed: bool,
 }
 
 /// Tên trường để báo lỗi: mã cột, hoặc tiêu đề nếu cột không có mã.
@@ -93,43 +96,196 @@ pub fn field_name(col: &Column) -> &str {
 }
 
 fn found(col: &Column, rule: &'static str, value: &str, msg: impl Into<String>) -> Found {
-    Found { rule, level: level_of(rule), col: col.idx, field: field_name(col).to_string(), value: value.to_string(), msg: msg.into() }
+    Found { rule, level: level_of(rule), col: col.idx, field: field_name(col).to_string(), value: value.to_string(), msg: msg.into(), fixed: false }
 }
 
-/// Chuẩn hoá và kiểm tra giá trị một ô theo cột template: in hoa, CCCD, ngày, danh mục.
-/// Trả về giá trị đã chuẩn hoá và các vấn đề (giá trị báo lỗi là `raw`).
+/// Vấn đề đã được sửa tự động: ghi lại giá trị cũ và giá trị mới
+fn fixed(col: &Column, rule: &'static str, raw: &str, new: &str, what: &str) -> Found {
+    Found { fixed: true, ..found(col, rule, raw, format!("{what} - sửa thành \"{new}\"")) }
+}
+
+/// Bỏ ký tự ẩn (zero-width, BOM), đổi khoảng trắng đặc biệt / xuống dòng / tab thành dấu cách,
+/// gộp khoảng trắng liên tiếp, cắt hai đầu.
+pub fn clean_spaces(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut space = false;
+    for c in s.chars() {
+        let c = match c {
+            '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}' => continue,
+            '\u{00A0}' | '\u{2007}' | '\u{202F}' | '\t' | '\r' | '\n' => ' ',
+            c if c.is_control() => continue,
+            c => c,
+        };
+        if c == ' ' {
+            space = true;
+            continue;
+        }
+        if space && !out.is_empty() {
+            out.push(' ');
+        }
+        space = false;
+        out.push(c);
+    }
+    out
+}
+
+static RE_NUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d+)(?:([.,])(\d+))?$").unwrap());
+static RE_BP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{2,3}/\d{2,3}$").unwrap());
+static RE_PULSE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{2,3}-\d{2,3}$").unwrap());
+static RE_ICD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z]\d{2}(\.[0-9A-Z]{1,4})?$").unwrap());
+
+/// Chuẩn hoá và kiểm tra giá trị một ô theo cột template (luật B1, D1, D2, E1-E11, G1).
+/// Trả về giá trị đã chuẩn hoá theo template và các vấn đề tìm thấy (giá trị báo lỗi là `raw`).
+/// Vấn đề có `fixed = true` đã được chuẩn hoá trong giá trị trả về.
 pub fn cell(col: &Column, raw: &str) -> (String, Vec<Found>) {
     let mut out = Vec::new();
-    let mut v = raw.to_string();
-    let code = col.code.as_str();
-    if UPPER_FIELDS.contains(&code) {
-        v = nfc_lower(&v).to_uppercase();
+    let mut v = clean_spaces(raw);
+    if v != raw {
+        out.push(fixed(col, "G1", raw, &v, "Khoảng trắng thừa / ký tự ẩn / xuống dòng"));
     }
-    if code.starts_with("SO_CCCD") {
-        let clean: String = v.chars().filter(|c| !c.is_whitespace()).collect();
-        let clean = clean.strip_suffix(".0").unwrap_or(&clean).to_string();
-        v = if is_digits(&clean) && clean.len() == 11 { format!("0{clean}") } else { clean };
-        if !(is_digits(&v) && (v.len() == 12 || v.len() == 9)) {
-            out.push(found(col, "E4", raw, "Số CCCD/định danh không đủ 12 số (hoặc 9 số CMND)"));
+    if v.is_empty() {
+        return (v, out);
+    }
+    match kind(col) {
+        Kind::Text => {}
+        Kind::UpperName => {
+            let u = nfc_lower(&v).to_uppercase();
+            if u != v {
+                out.push(fixed(col, "E3", raw, &u, "Họ tên phải viết IN HOA"));
+                v = u;
+            }
         }
-    }
-    let hint_l = col.hint.to_uppercase();
-    let is_date = matches!(code, "NGAY_SINH" | "NGAYCAP_CCCD") || (hint_l.contains("DD/MM/YYYY") && !hint_l.contains("HH:MM"));
-    if is_date {
-        match parse_date(&v) {
-            Some((d, _)) => v = d.format(D_FMT).to_string(),
-            None => out.push(found(col, "E2", raw, "Ngày không đúng định dạng DD/MM/YYYY")),
+        Kind::Cccd => {
+            let c: String = v.chars().filter(|c| !c.is_whitespace()).collect();
+            let c = c.strip_suffix(".0").unwrap_or(&c).to_string();
+            if is_digits(&c) && c.len() == 11 {
+                let p = format!("0{c}");
+                out.push(fixed(col, "B1", raw, &p, "Số CCCD bị mất số 0 đầu"));
+                v = p;
+            } else if c != v {
+                out.push(fixed(col, "G1", raw, &c, "Số CCCD có khoảng trắng / định dạng số"));
+                v = c;
+            }
+            if !(is_digits(&v) && (v.len() == 12 || v.len() == 9)) {
+                out.push(found(col, "E4", raw, "Số CCCD/định danh không đủ 12 số (hoặc 9 số CMND)"));
+            }
         }
-    }
-    if let Some(list) = &col.list {
-        match list.resolve(&v) {
-            Some(x) => v = x,
-            None => {
-                let mut sample: Vec<&str> = list.items.iter().take(6).map(|s| s.as_str()).collect();
-                if list.items.len() > 6 {
-                    sample.push("...");
+        Kind::Date => match parse_date(&v) {
+            Some((d, _)) => {
+                let f = d.format(D_FMT).to_string();
+                if f != v {
+                    out.push(fixed(col, "E2", raw, &f, "Ngày phải theo định dạng DD/MM/YYYY"));
+                    v = f;
                 }
-                out.push(found(col, "D1", raw, format!("Giá trị không có trong danh mục ({})", sample.join(", "))));
+            }
+            None => out.push(found(col, "E2", raw, "Ngày không đúng định dạng DD/MM/YYYY")),
+        },
+        Kind::DateTime => match parse_date(&v) {
+            Some((d, Some(t))) => {
+                let f = d.and_time(t).format(DT_FMT).to_string();
+                if f != v {
+                    out.push(fixed(col, "E1", raw, &f, "Ngày giờ phải theo định dạng HH:mm DD/MM/YYYY"));
+                    v = f;
+                }
+            }
+            Some((_, None)) => out.push(found(col, "E1", raw, "Thiếu giờ: phải theo định dạng HH:mm DD/MM/YYYY")),
+            None => out.push(found(col, "E1", raw, "Ngày giờ không đúng định dạng HH:mm DD/MM/YYYY")),
+        },
+        Kind::Phone => {
+            let mut d: String = v.chars().filter(|c| !matches!(c, ' ' | '.' | '-' | '(' | ')')).collect();
+            if let Some(r) = d.strip_prefix("+84") {
+                d = format!("0{r}");
+            } else if d.len() == 11 && d.starts_with("84") && is_digits(&d) {
+                d = format!("0{}", &d[2..]);
+            }
+            if is_digits(&d) && d.len() == 9 && !d.starts_with('0') {
+                d = format!("0{d}");
+            }
+            if is_digits(&d) && d.len() == 10 && d.starts_with('0') {
+                if d != v {
+                    out.push(fixed(col, "E5", raw, &d, "Số điện thoại phải gồm 10 số, bắt đầu bằng 0"));
+                    v = d;
+                }
+            } else {
+                out.push(found(col, "E5", raw, "Số điện thoại phải gồm 10 số, bắt đầu bằng 0"));
+            }
+        }
+        Kind::Number(sep) => match RE_NUM.captures(&v) {
+            None => out.push(found(col, "E7", raw, "Phải là số (không kèm chữ / đơn vị)")),
+            Some(c) => {
+                if let (Some(s), Some(frac)) = (c.get(2), c.get(3)) {
+                    if col.hint.to_uppercase().contains("2 CHỮ SỐ SAU DẤU THẬP PHÂN") && frac.as_str().len() > 2 {
+                        out.push(found(col, "E6", raw, "Tối đa 2 chữ số sau dấu thập phân"));
+                    }
+                    if s.as_str() != sep.ch().to_string() {
+                        let f = format!("{}{}{}", &c[1], sep.ch(), frac.as_str());
+                        out.push(fixed(col, "E6", raw, &f, &format!("Dấu thập phân phải là \"{}\" theo template", sep.ch())));
+                        v = f;
+                    }
+                }
+            }
+        },
+        Kind::BloodPressure => {
+            let c: String = v.chars().filter(|c| !c.is_whitespace()).collect();
+            if RE_BP.is_match(&c) {
+                if c != v {
+                    out.push(fixed(col, "E8", raw, &c, "Huyết áp phải theo dạng số/số"));
+                    v = c;
+                }
+            } else {
+                out.push(found(col, "E8", raw, "Huyết áp phải theo dạng số/số, ví dụ 120/80"));
+            }
+        }
+        Kind::Pulse => {
+            let c: String = v.chars().filter(|c| !c.is_whitespace()).map(|c| if matches!(c, '–' | '—' | '−') { '-' } else { c }).collect();
+            if RE_PULSE.is_match(&c) {
+                if c != v {
+                    out.push(fixed(col, "E9", raw, &c, "Mạch phải theo dạng số-số"));
+                    v = c;
+                }
+            } else {
+                out.push(found(col, "E9", raw, "Mạch phải theo dạng số-số, ví dụ 60-80"));
+            }
+        }
+        k @ (Kind::ProvinceCode | Kind::WardCode) => {
+            let (n, what) = if k == Kind::ProvinceCode { (2, "Mã tỉnh phải gồm 2 chữ số") } else { (5, "Mã xã phải gồm 5 chữ số") };
+            if is_digits(&v) && v.len() < n {
+                let p = format!("{v:0>n$}");
+                out.push(fixed(col, "B1", raw, &p, "Mã bị mất số 0 đầu"));
+                v = p;
+            } else if !(is_digits(&v) && v.len() == n) {
+                out.push(found(col, "E10", raw, what));
+            }
+        }
+        Kind::Icd => {
+            let codes: Vec<String> =
+                v.split(|c: char| c == ';' || c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).map(|s| s.to_uppercase()).collect();
+            if !codes.is_empty() && codes.iter().all(|c| RE_ICD.is_match(c)) {
+                let j = codes.join(";");
+                if j != v {
+                    out.push(fixed(col, "E11", raw, &j, "Mã ICD-10 phải viết hoa, phân cách bằng dấu ;"));
+                    v = j;
+                }
+            } else {
+                out.push(found(col, "E11", raw, "Mã ICD-10 sai dạng (ví dụ J00;K29.7)"));
+            }
+        }
+        Kind::List => {
+            let list = col.list.as_ref().expect("cột danh mục");
+            match list.resolve(&v) {
+                Some(x) => {
+                    if x != v {
+                        out.push(fixed(col, "D2", raw, &x, "Giá trị danh mục sai chính tả / nhập bằng mã"));
+                        v = x;
+                    }
+                }
+                None => {
+                    let mut sample: Vec<&str> = list.items.iter().take(6).map(|s| s.as_str()).collect();
+                    if list.items.len() > 6 {
+                        sample.push("...");
+                    }
+                    out.push(found(col, "D1", raw, format!("Giá trị không có trong danh mục ({})", sample.join(", "))));
+                }
             }
         }
     }
@@ -259,7 +415,8 @@ mod tests {
     fn cell_pads_cccd_with_11_digits() {
         let (v, found) = cell(col("SO_CCCD"), "12345678901");
         assert_eq!(v, "012345678901");
-        assert!(found.is_empty());
+        assert_eq!(found.len(), 1);
+        assert!(found[0].fixed && found[0].rule == "B1", "{found:?}");
     }
 
     #[test]
@@ -382,5 +539,124 @@ mod tests {
         assert_eq!((age.rule, age.level), ("F6", Level::CanhBao));
         let g = f.iter().find(|x| x.field == "SO_CCCD_NGH").unwrap();
         assert_eq!((g.rule, g.level), ("F10", Level::CanhBao));
+    }
+
+    // ---- Luật định dạng E / vệ sinh G (T4) ----
+
+    /// Kết quả kiểm tra một ô: (giá trị sau chuẩn hoá, [(luật, đã sửa?)])
+    fn chk(code: &str, raw: &str) -> (String, Vec<(&'static str, bool)>) {
+        let (v, f) = cell(col(code), raw);
+        (v, f.iter().map(|x| (x.rule, x.fixed)).collect())
+    }
+
+    fn ok(code: &str, raw: &str) {
+        let (v, f) = chk(code, raw);
+        assert!(f.is_empty(), "{code} '{raw}' lẽ ra hợp lệ: {f:?}");
+        assert_eq!(v, raw);
+    }
+
+    fn fixed(code: &str, raw: &str, rule: &str, want: &str) {
+        let (v, f) = chk(code, raw);
+        assert_eq!(f, vec![(rule_id(rule), true)], "{code} '{raw}'");
+        assert_eq!(v, want, "{code} '{raw}'");
+    }
+
+    fn error(code: &str, raw: &str, rule: &str) {
+        let (_, f) = chk(code, raw);
+        assert!(f.contains(&(rule_id(rule), false)), "{code} '{raw}' lẽ ra lỗi {rule}: {f:?}");
+    }
+
+    fn rule_id(id: &str) -> &'static str {
+        super::rule(id).id
+    }
+
+    #[test]
+    fn e1_exam_datetime_must_be_hh_mm_dd_mm_yyyy() {
+        ok("NGAY_VAO", "15:20 31/03/2017");
+        fixed("NGAY_VAO", "31/03/2017 15:20", "E1", "15:20 31/03/2017");
+        error("NGAY_VAO", "31/03/2017", "E1");
+        error("NGAY_VAO", "abc", "E1");
+    }
+
+    #[test]
+    fn e2_date_must_be_dd_mm_yyyy() {
+        ok("NGAY_SINH", "15/03/2015");
+        fixed("NGAY_SINH", "2015-03-15", "E2", "15/03/2015");
+        error("NGAY_SINH", "31/02/2015", "E2");
+    }
+
+    #[test]
+    fn e3_names_must_be_upper_case() {
+        ok("HO_TEN", "NGUYỄN VĂN A");
+        fixed("HO_TEN", "Nguyễn Văn A", "E3", "NGUYỄN VĂN A");
+    }
+
+    #[test]
+    fn e5_phone_must_be_10_digits_starting_with_0() {
+        ok("DIEN_THOAI", "0977889123");
+        fixed("DIEN_THOAI", "0977.889.123", "E5", "0977889123");
+        fixed("DIEN_THOAI", "977889123", "E5", "0977889123");
+        fixed("DIEN_THOAI", "+84977889123", "E5", "0977889123");
+        error("DIEN_THOAI", "12345", "E5");
+    }
+
+    #[test]
+    fn e6_decimal_separator_follows_each_template_column() {
+        ok("CHIEU_CAO", "160.5");
+        fixed("CHIEU_CAO", "160,5", "E6", "160.5");
+        error("CHIEU_CAO", "160.555", "E6");
+        ok("CHI_SO_BMI", "23,43");
+        fixed("CHI_SO_BMI", "23.43", "E6", "23,43");
+    }
+
+    #[test]
+    fn e7_number_columns_reject_text() {
+        ok("CAN_NANG", "60");
+        error("CAN_NANG", "sáu mươi", "E7");
+        error("CAN_NANG", "60kg", "E7");
+    }
+
+    #[test]
+    fn e8_blood_pressure_must_be_number_slash_number() {
+        ok("HUYET_AP", "120/80");
+        fixed("HUYET_AP", "120 / 80", "E8", "120/80");
+        error("HUYET_AP", "120", "E8");
+    }
+
+    #[test]
+    fn e9_pulse_must_be_number_dash_number() {
+        ok("MACH", "60-80");
+        fixed("MACH", "60 – 80", "E9", "60-80");
+        error("MACH", "80", "E9");
+        error("MACH", "nhanh", "E9");
+    }
+
+    #[test]
+    fn e10_province_and_ward_codes_keep_leading_zeros() {
+        ok("MATINH_CU_TRU", "01");
+        fixed("MATINH_CU_TRU", "1", "B1", "01");
+        error("MATINH_CU_TRU", "001", "E10");
+        ok("MAXA_CU_TRU", "00167");
+        fixed("MAXA_CU_TRU", "167", "B1", "00167");
+        error("MAXA_CU_TRU", "abc", "E10");
+    }
+
+    #[test]
+    fn e11_icd10_codes_separated_by_semicolon() {
+        ok("KET_LUAN_BENH", "J00;K29.7");
+        fixed("KET_LUAN_BENH", "j00, k29.7", "E11", "J00;K29.7");
+        error("KET_LUAN_BENH", "viêm họng", "E11");
+    }
+
+    #[test]
+    fn g1_extra_spaces_hidden_chars_and_newlines_are_cleaned() {
+        fixed("DIA_CHI", "Số 1  ngõ 2\n", "G1", "Số 1 ngõ 2");
+        fixed("DIA_CHI", "Số\u{00A0}1\u{200B}", "G1", "Số 1");
+        ok("DIA_CHI", "Số 1 ngõ 2");
+    }
+
+    #[test]
+    fn catalog_value_typed_differently_is_fixed_d2() {
+        fixed("GIOI_TINH", "nam", "D2", "Nam");
     }
 }

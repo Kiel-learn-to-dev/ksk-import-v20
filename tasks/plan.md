@@ -153,15 +153,15 @@ Hàm luật nhận dữ liệu **theo cột của template**, nên dùng lại �
 
 **Phụ thuộc:** T2 | **File:** `src/convert.rs`, `src/validate.rs`, `src/report.rs`, `src/gui.rs` | **Cỡ:** M
 
-#### Task 4: Luật định dạng theo template (E)
+#### Task 4: Luật định dạng theo template (E) ✔
 **Mô tả:**
 - Suy `FieldKind` cho từng cột từ hướng dẫn và bảng mã cột.
 - Viết các luật E1–E11; mỗi luật có test cho ít nhất một giá trị đúng và một giá trị sai.
 - Luật áp dụng cả lúc chuyển đổi: những gì sửa được thì chuẩn hoá luôn, ví dụ chiều cao `160,5` → `160.5`.
 
 **Tiêu chí nghiệm thu:**
-- [ ] Mỗi luật E có test đúng/sai
-- [ ] `FieldKind` của 3 template khớp bảng trong kế hoạch (test duyệt toàn bộ cột)
+- [x] Mỗi luật E có test đúng/sai (kèm G1, D2)
+- [x] `FieldKind` của 3 template khớp bảng trong kế hoạch (test duyệt toàn bộ cột)
 
 **Phụ thuộc:** T3 | **File:** `src/validate.rs`, `src/fields.rs` | **Cỡ:** M
 
