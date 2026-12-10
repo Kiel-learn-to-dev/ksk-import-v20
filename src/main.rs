@@ -3,6 +3,7 @@
 mod convert;
 mod fields;
 mod gui;
+mod import_file;
 mod job;
 mod normalize;
 mod report;

@@ -179,7 +179,7 @@ Hàm luật nhận dữ liệu **theo cột của template**, nên dùng lại �
 
 ### Giai đoạn 2: Kiểm tra file import
 
-#### Task 6: Đọc file import + kiểm tra cấu trúc (A)
+#### Task 6: Đọc file import + kiểm tra cấu trúc (A) ✔
 **Mô tả:** module `import_file.rs`:
 - tìm dòng mã cột và chọn template khớp nhất;
 - đọc dữ liệu từ dòng 4 thành `Cell { text, kind }`, giữ số dòng Excel;

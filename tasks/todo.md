@@ -6,7 +6,7 @@
 - [x] T4 Luật định dạng theo template (E)
 - [x] T5 Luật logic giữa các trường (F)
 - [ ] Mốc: Nền móng (người dùng duyệt luật mới trên file thật)
-- [ ] T6 Đọc file import + kiểm cấu trúc (A)
+- [x] T6 Đọc file import + kiểm cấu trúc (A)
 - [ ] T7 Luật kiểu ô (B) + vệ sinh (G) + kiểm tra toàn file
 - [ ] T8 --check CLI + file báo lỗi kiểm tra
 - [ ] Mốc: Kiểm tra file
