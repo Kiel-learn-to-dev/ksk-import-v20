@@ -2,17 +2,19 @@
 
 - [x] T1 Khởi tạo git + test chốt hành vi chuyển đổi
 - [ ] T2 Tách bộ luật ra validate.rs
-- [ ] T3 Mức Lỗi (chặn import)
-- [ ] Mốc: Nền móng
-- [ ] T4 Đọc file import + kiểm cấu trúc
-- [ ] T5 Luật kiểu ô + kiểm tra toàn file
-- [ ] T6 --check CLI + file báo lỗi kiểm tra
+- [ ] T3 Bảng luật + mức Lỗi/Cảnh báo
+- [ ] T4 Luật định dạng theo template (E)
+- [ ] T5 Luật logic giữa các trường (F)
+- [ ] Mốc: Nền móng (người dùng duyệt luật mới trên file thật)
+- [ ] T6 Đọc file import + kiểm cấu trúc (A)
+- [ ] T7 Luật kiểu ô (B) + vệ sinh (G) + kiểm tra toàn file
+- [ ] T8 --check CLI + file báo lỗi kiểm tra
 - [ ] Mốc: Kiểm tra file
-- [ ] T7 Sửa tự động -> _sach.xlsx
-- [ ] T8 Xếp giờ (dồn lịch / chỉ lấp) + luật giờ
-- [ ] T9 Chia lô + --fix CLI
-- [ ] T10 Tự kiểm lại sau chuyển đổi
+- [ ] T9 Sửa tự động -> _sach.xlsx
+- [ ] T10 Xếp giờ (dồn lịch / chỉ lấp)
+- [ ] T11 Chia lô 500 + --fix CLI
+- [ ] T12 Tự kiểm lại sau chuyển đổi
 - [ ] Mốc: Lõi hoàn chỉnh
-- [ ] T11 GUI trang kiểm tra
-- [ ] T12 GUI sửa + xếp giờ + chia lô
+- [ ] T13 GUI trang kiểm tra
+- [ ] T14 GUI sửa + xếp giờ + chia lô
 - [ ] Mốc: Hoàn thành
