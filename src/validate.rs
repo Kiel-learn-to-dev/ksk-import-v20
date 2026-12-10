@@ -833,33 +833,8 @@ mod tests {
 
     // ---- Luật logic giữa các trường F (T5) ----
 
-    /// Dòng hợp lệ đầy đủ, có địa giới / bác sĩ / chỉ số thật lấy từ danh mục của template
     fn valid_row() -> Vec<String> {
-        let mut r = vec![String::new(); t().columns.len()];
-        let mut set = |code: &str, v: &str| r[col(code).idx] = v.to_string();
-        let (tinh_code, tinh_name) = t().provinces[0].clone();
-        let (_, xa_code, xa_name) = t().wards.iter().find(|w| w.0 == tinh_code).unwrap().clone();
-        let (bs_id, bs_name) = t().doctors[0].clone();
-        set("NGAY_VAO", "07:00 20/11/2026");
-        set("THOI_GIAN_KET_THUC_KHAM", "07:05 20/11/2026");
-        set("HO_TEN", "NGUYỄN VĂN A");
-        set("NGAY_SINH", "15/03/2015");
-        set("SO_CCCD", "012345678901");
-        set("NGAYCAP_CCCD", "01/06/2024");
-        set("TINH_CU_TRU", &tinh_name);
-        set("MATINH_CU_TRU", &tinh_code);
-        set("XA_CU_TRU", &xa_name);
-        set("MAXA_CU_TRU", &xa_code);
-        set("BAC_SI_KET_LUAN", &bs_name);
-        set("ID_BAC_SI_KET_LUAN", &bs_id);
-        set("TSGD_MAC_BENH", "Có");
-        set("TSGD_MA_BENH", "J45");
-        set("CHIEU_CAO", "160");
-        set("CAN_NANG", "60");
-        set("CHI_SO_BMI", "23,44");
-        set("HUYET_AP", "120/80");
-        set("MACH", "60-80");
-        r
+        crate::testutil::valid_row()
     }
 
     fn with_v(mut r: Vec<String>, code: &str, v: &str) -> Vec<String> {

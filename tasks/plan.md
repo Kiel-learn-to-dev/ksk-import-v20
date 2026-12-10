@@ -192,7 +192,7 @@ Hàm luật nhận dữ liệu **theo cột của template**, nên dùng lại �
 
 **Phụ thuộc:** T3 | **File:** `src/import_file.rs` | **Cỡ:** M
 
-#### Task 7: Luật kiểu ô (B) + vệ sinh (G) + kiểm tra toàn file
+#### Task 7: Luật kiểu ô (B) + vệ sinh (G) + kiểm tra toàn file ✔
 **Mô tả:** `check(&ImportFile, &Template) -> CheckResult`: chạy B, G rồi toàn bộ luật C–F theo vị trí ô (ví dụ `H12`).
 
 **Tiêu chí nghiệm thu:**

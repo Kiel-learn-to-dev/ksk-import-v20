@@ -33,6 +33,8 @@ pub enum CellKind {
 pub struct Cell {
     pub text: String,
     pub kind: CellKind,
+    /// ô có công thức (`text` là giá trị đã tính lưu trong file)
+    pub formula: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -137,6 +139,7 @@ pub fn read(path: &Path, templates: &[Template]) -> Result<ImportFile, String> {
     let _ = score;
     let tpl = &templates[ti];
     let (_, range, grid) = ranges.into_iter().find(|r| r.0 == sheet).expect("sheet đã đọc");
+    let formulas = wb.worksheet_formula(&sheet).ok();
     file.sheet_name = sheet;
     file.template = Some(ti);
     file.code_row = hr;
@@ -153,11 +156,19 @@ pub fn read(path: &Path, templates: &[Template]) -> Result<ImportFile, String> {
         if r < hr + 2 {
             continue;
         }
-        let mut cells = vec![Cell { text: String::new(), kind: CellKind::Empty }; width.max(sc + row.len())];
+        let mut cells = vec![Cell { text: String::new(), kind: CellKind::Empty, formula: false }; width.max(sc + row.len())];
         for (j, d) in row.iter().enumerate() {
-            cells[sc + j] = Cell { text: data_to_string(d), kind: kind_of(d) };
+            cells[sc + j] = Cell { text: data_to_string(d), kind: kind_of(d), formula: false };
         }
-        if cells.iter().all(|c| c.kind == CellKind::Empty) {
+        if let Some(fr) = &formulas {
+            let (fsr, fsc) = fr.start().map(|(r, c)| (r as usize, c as usize)).unwrap_or((0, 0));
+            for (j, cell) in cells.iter_mut().enumerate() {
+                if r >= fsr && j >= fsc {
+                    cell.formula = fr.get((r - fsr, j - fsc)).is_some_and(|f| !f.trim().is_empty());
+                }
+            }
+        }
+        if cells.iter().all(|c| c.kind == CellKind::Empty && !c.formula) {
             continue;
         }
         cells.truncate(width.max(1));
@@ -229,22 +240,9 @@ fn structure(file: &mut ImportFile, tpl: &Template, g: &Grid) {
 mod tests {
     use super::*;
     use crate::template::Group;
-    use crate::testutil::{templates, tpl};
+    use crate::testutil::{like_template, templates, tpl, Tmp};
     use crate::writer;
     use rust_xlsxwriter::{ExcelDateTime, Format, Workbook};
-
-    /// File tạm trong thư mục tạm của hệ thống, xoá khi ra khỏi phạm vi.
-    struct Tmp(PathBuf);
-    impl Tmp {
-        fn new(name: &str) -> Self {
-            Tmp(std::env::temp_dir().join(format!("ksk_test_{}_{name}.xlsx", std::process::id())))
-        }
-    }
-    impl Drop for Tmp {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
 
     fn t() -> &'static Template {
         tpl(Group::Tu6Den18)
@@ -265,21 +263,8 @@ mod tests {
         f.problems.iter().map(|p| p.rule).collect()
     }
 
-    /// Ghi 3 dòng đầu như template theo thứ tự cột `order` (chỉ số cột template), rồi gọi `data`.
     fn handmade(name: &str, order: &[usize], data: impl Fn(&mut rust_xlsxwriter::Worksheet)) -> Tmp {
-        let tmp = Tmp::new(name);
-        let mut wb = Workbook::new();
-        let ws = wb.add_worksheet();
-        for (fc, &tc) in order.iter().enumerate() {
-            let c = &t().columns[tc];
-            let fc = fc as u16;
-            ws.write_string(0, fc, &c.title).unwrap();
-            ws.write_string(1, fc, &c.code).unwrap();
-            ws.write_string(2, fc, &c.hint).unwrap();
-        }
-        data(ws);
-        wb.save(&tmp.0).unwrap();
-        tmp
+        like_template(t(), name, order, data)
     }
 
     fn all_cols() -> Vec<usize> {
