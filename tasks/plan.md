@@ -23,7 +23,7 @@ Các luật kiểm tra lấy **từ chính template**: dấu `*` ở tiêu đề
 | Tăng số bàn khi ngày đã có giờ | **Dồn lịch lại** |
 | Nguyên tắc chung | **Bắt buộc giống template.** Khác template thì sửa cho giống (sửa tự động nếu chắc chắn); không sửa được thì là Lỗi chặn import. Tool sinh ra để ngăn trạm y tế gom dữ liệu từ nhiều nguồn mà không kiểm tra lại |
 | Dấu thập phân | **Theo đúng từng cột của template**: cột nào hướng dẫn/ví dụ dùng dấu chấm thì dấu chấm, cột nào ví dụ dùng dấu phẩy thì dấu phẩy. Sai dấu → Lỗi, sửa tự động |
-| Mạch | **Bắt buộc dạng `số-số`** như ví dụ (`60-80`). Biến thể chuẩn hoá được (`60 - 80`, `60–80`) → sửa tự động; chỉ một số (`80`) hoặc chữ → Lỗi, trạm phải nhập lại (app không tự bịa khoảng) |
+| Mạch | **Bắt buộc dạng `số-số`** như ví dụ (`60-80`). Biến thể chuẩn hoá được (`60 - 80`, `60–80`) → sửa tự động; chỉ một số (`80`) → sửa tự động thành ±5 (`75-85`) theo yêu cầu người dùng 10/12/2026; chữ → Lỗi, trạm phải nhập lại |
 
 ## Quyết định thiết kế
 

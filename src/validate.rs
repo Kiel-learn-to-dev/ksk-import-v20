@@ -51,7 +51,7 @@ pub const RULES: &[Rule] = &[
     r("E6", L, true, "Sai dấu thập phân so với template"),
     r("E7", L, false, "Cột số có giá trị không phải số"),
     r("E8", L, false, "Huyết áp không theo dạng số/số"),
-    r("E9", L, false, "Mạch không theo dạng số-số"),
+    r("E9", L, true, "Mạch không theo dạng số-số (chỉ 1 số thì sửa thành số±5)"),
     r("E10", L, false, "Mã tỉnh không đủ 2 số / mã xã không đủ 5 số"),
     r("E11", L, true, "Mã ICD-10 sai dạng"),
     r("F1", L, true, "Tỉnh / xã / mã không khớp danh mục"),
@@ -239,7 +239,11 @@ pub fn cell(col: &Column, raw: &str) -> (String, Vec<Found>) {
             }
         }
         Kind::Pulse => {
-            let c: String = v.chars().filter(|c| !c.is_whitespace()).map(|c| if matches!(c, '–' | '—' | '−') { '-' } else { c }).collect();
+            let mut c: String = v.chars().filter(|c| !c.is_whitespace()).map(|c| if matches!(c, '–' | '—' | '−') { '-' } else { c }).collect();
+            // Chỉ điền 1 số: lấy ±5 thành khoảng số-số.
+            if let Ok(n) = c.parse::<u32>() {
+                c = format!("{}-{}", n.saturating_sub(5), n + 5);
+            }
             if RE_PULSE.is_match(&c) {
                 if c != v {
                     out.push(fixed(col, "E9", raw, &c, "Mạch phải theo dạng số-số"));
@@ -798,7 +802,15 @@ mod tests {
     fn e9_pulse_must_be_number_dash_number() {
         ok("MACH", "60-80");
         fixed("MACH", "60 – 80", "E9", "60-80");
-        error("MACH", "80", "E9");
+        error("MACH", "nhanh", "E9");
+    }
+
+    #[test]
+    fn e9_single_pulse_number_becomes_range_plus_minus_5() {
+        fixed("MACH", "80", "E9", "75-85");
+        fixed("MACH", "72", "E9", "67-77");
+        fixed("MACH", "100", "E9", "95-105");
+        error("MACH", "12", "E9"); // 7-17 không đúng dạng số-số 2-3 chữ số
         error("MACH", "nhanh", "E9");
     }
 
