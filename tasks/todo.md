@@ -13,7 +13,7 @@
 - [x] T9 Sửa tự động -> _sach.xlsx
 - [x] T10 Xếp giờ (dồn lịch / chỉ lấp)
 - [x] T11 Chia lô 500 + --fix CLI
-- [ ] T12 Tự kiểm lại sau chuyển đổi
+- [x] T12 Tự kiểm lại sau chuyển đổi
 - [ ] Mốc: Lõi hoàn chỉnh
 - [ ] T13 GUI trang kiểm tra
 - [ ] T14 GUI sửa + xếp giờ + chia lô

@@ -256,7 +256,7 @@ Ghi lại `NGAY_VAO` và `THOI_GIAN_KET_THUC_KHAM`; vượt 23:59 thì dời san
 
 **Phụ thuộc:** T10 | **File:** `src/fix.rs`, `src/main.rs` | **Cỡ:** S
 
-#### Task 12: Tự kiểm tra lại sau khi chuyển đổi
+#### Task 12: Tự kiểm tra lại sau khi chuyển đổi ✔
 **Mô tả:** sau `job::run`, đọc lại file vừa ghi và chạy `check`. Nếu có Lỗi nhóm A, B, G (lỗi do chính app) thì đưa vào kết quả.
 
 **Tiêu chí nghiệm thu:**
