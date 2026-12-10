@@ -4,7 +4,7 @@
 - [x] T2 Tách bộ luật ra validate.rs
 - [x] T3 Bảng luật + mức Lỗi/Cảnh báo
 - [x] T4 Luật định dạng theo template (E)
-- [ ] T5 Luật logic giữa các trường (F)
+- [x] T5 Luật logic giữa các trường (F)
 - [ ] Mốc: Nền móng (người dùng duyệt luật mới trên file thật)
 - [ ] T6 Đọc file import + kiểm cấu trúc (A)
 - [ ] T7 Luật kiểu ô (B) + vệ sinh (G) + kiểm tra toàn file

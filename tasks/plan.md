@@ -165,7 +165,7 @@ Hàm luật nhận dữ liệu **theo cột của template**, nên dùng lại �
 
 **Phụ thuộc:** T3 | **File:** `src/validate.rs`, `src/fields.rs` | **Cỡ:** M
 
-#### Task 5: Luật logic giữa các trường (F)
+#### Task 5: Luật logic giữa các trường (F) ✔
 **Mô tả:** viết F1–F5, F7–F9; F6 và F10 đã có từ trước.
 
 **Tiêu chí nghiệm thu:**

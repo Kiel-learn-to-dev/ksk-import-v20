@@ -3,9 +3,9 @@
 
 use crate::convert::{age_at, parse_date, Level, DT_FMT};
 use crate::fields::{kind, Kind};
-use crate::normalize::{is_digits, nfc_lower};
+use crate::normalize::{is_digits, nfc_lower, tone_key};
 use crate::template::{Column, Group, Template};
-use chrono::NaiveDate;
+use chrono::{NaiveDate, NaiveDateTime};
 use regex::Regex;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -88,6 +88,8 @@ pub struct Found {
     pub msg: String,
     /// true = giá trị đã được chuẩn hoá theo template (sửa tự động); false = phải sửa tay
     pub fixed: bool,
+    /// Giá trị đúng cho ô này (nếu xác định được): đã áp dụng khi `fixed`, còn lại là đề xuất để sửa tự động
+    pub fix: Option<String>,
 }
 
 /// Tên trường để báo lỗi: mã cột, hoặc tiêu đề nếu cột không có mã.
@@ -96,12 +98,12 @@ pub fn field_name(col: &Column) -> &str {
 }
 
 fn found(col: &Column, rule: &'static str, value: &str, msg: impl Into<String>) -> Found {
-    Found { rule, level: level_of(rule), col: col.idx, field: field_name(col).to_string(), value: value.to_string(), msg: msg.into(), fixed: false }
+    Found { rule, level: level_of(rule), col: col.idx, field: field_name(col).to_string(), value: value.to_string(), msg: msg.into(), fixed: false, fix: None }
 }
 
 /// Vấn đề đã được sửa tự động: ghi lại giá trị cũ và giá trị mới
 fn fixed(col: &Column, rule: &'static str, raw: &str, new: &str, what: &str) -> Found {
-    Found { fixed: true, ..found(col, rule, raw, format!("{what} - sửa thành \"{new}\"")) }
+    Found { fixed: true, fix: Some(new.to_string()), ..found(col, rule, raw, format!("{what} - sửa thành \"{new}\"")) }
 }
 
 /// Bỏ ký tự ẩn (zero-width, BOM), đổi khoảng trắng đặc biệt / xuống dòng / tab thành dấu cách,
@@ -310,7 +312,7 @@ pub fn row(tpl: &Template, out: &[String], exam: Option<NaiveDate>) -> Vec<Found
     if let (Some(c), Some(exam)) = (col_of("NGAY_SINH"), exam) {
         if let Some((b, _)) = parse_date(&out[c.idx]) {
             let age = age_at(b, exam);
-            if !tpl.group.age_ok(age) {
+            if b <= exam && !tpl.group.age_ok(age) {
                 res.push(found(
                     c,
                     "F6",
@@ -344,6 +346,175 @@ pub fn row(tpl: &Template, out: &[String], exam: Option<NaiveDate>) -> Vec<Found
         let re = regex::Regex::new(r"^\s*\d+\s*-\s*.+;\s*\d+\s*$").unwrap();
         if re.is_match(&out[c.idx]) {
             res.push(found(c, "F10", &out[c.idx], "Địa chỉ có vẻ bị nhập nhầm (giống mã đối tượng)"));
+        }
+    }
+    logic(tpl, out, exam, &mut res);
+    res
+}
+
+/// Số theo dấu thập phân bất kỳ ("23,44" hoặc "23.44").
+fn num(s: &str) -> Option<f64> {
+    s.trim().replace(',', ".").parse().ok()
+}
+
+/// Cặp số "a<sep>b" (huyết áp 120/80, mạch 60-80).
+fn pair(s: &str, sep: char) -> Option<(f64, f64)> {
+    let (a, b) = s.split_once(sep)?;
+    Some((num(a)?, num(b)?))
+}
+
+fn datetime(s: &str) -> Option<NaiveDateTime> {
+    NaiveDateTime::parse_from_str(s.trim(), DT_FMT).ok()
+}
+
+/// (cột câu hỏi, câu trả lời cần chi tiết, các cột chi tiết - chỉ cần một cột có dữ liệu)
+const DETAIL_PAIRS: &[(&str, &str, &[&str])] = &[
+    ("TSGD_MAC_BENH", "Có", &["TSGD_MA_BENH"]),
+    ("TSBT_MAC_BENH", "Có", &["TSBT_MA_BENH"]),
+    ("TSBT_DANG_DIEU_TRI_BENH", "Có", &["BENH_DANG_DIEU_TRI", "TSBT_MA_BENH"]),
+    ("TSBT_BENH_KHAC", "Có", &["TSBT_MA_BENH_KHAC"]),
+    ("SAN_KHOA", "Không", &["SAN_KHOA_KHONG_BT"]),
+    ("TIEM_CHUNG_CAC_LOAI_KHAC", "Được tiêm", &["TIEM_CHUNG_VAC_XIN_KHAC"]),
+    ("VAN_DE_SUC_KHOE", "Có", &["GHI_RO_VAN_DE_SUC_KHOE"]),
+];
+
+/// Khoảng hợp lý của chỉ số đơn (cột, min, max).
+const RANGES: &[(&str, f64, f64)] = &[("CHIEU_CAO", 30.0, 250.0), ("CAN_NANG", 1.0, 300.0), ("NHIET_DO", 34.0, 43.0)];
+
+/// Luật logic giữa các trường (F1-F4, F7-F9) của một dòng.
+fn logic(tpl: &Template, out: &[String], exam: Option<NaiveDate>, res: &mut Vec<Found>) {
+    let get = |code: &str| tpl.col_by_code(code).map(|c| (c, out[c.idx].trim()));
+    let mut fix = |col: &Column, rule: &'static str, val: &str, msg: String, to: Option<String>| {
+        res.push(Found { fix: to, ..found(col, rule, val, msg) });
+    };
+
+    // F1: tỉnh / xã khớp danh mục
+    let mut tinh = None;
+    if let (Some((_, name)), Some((cc, code))) = (get("TINH_CU_TRU"), get("MATINH_CU_TRU")) {
+        if let Some((pc, _)) = tpl.provinces.iter().find(|p| !name.is_empty() && tone_key(&p.1) == tone_key(name)) {
+            tinh = Some(pc.clone());
+            if !code.is_empty() && code != pc {
+                fix(cc, "F1", code, format!("Mã tỉnh không khớp tỉnh \"{name}\" - đúng là \"{pc}\""), Some(pc.clone()));
+            }
+        }
+    }
+    if let (Some(tc), Some((xc, name)), Some((mc, code))) = (tinh, get("XA_CU_TRU"), get("MAXA_CU_TRU")) {
+        if !name.is_empty() {
+            let key = tone_key(name);
+            match tpl.wards.iter().find(|w| w.0 == tc && tone_key(&w.2) == key) {
+                Some((_, wc, _)) => {
+                    if !code.is_empty() && code != wc {
+                        fix(mc, "F1", code, format!("Mã xã không khớp xã \"{name}\" - đúng là \"{wc}\""), Some(wc.clone()));
+                    }
+                }
+                None if tpl.wards.iter().any(|w| tone_key(&w.2) == key) => {
+                    fix(xc, "F1", name, format!("Xã \"{name}\" không thuộc tỉnh đã chọn"), None);
+                }
+                None => {}
+            }
+        }
+    }
+
+    // F2: ID bác sĩ khớp bác sĩ kết luận
+    if let (Some((_, name)), Some((ic, id))) = (get("BAC_SI_KET_LUAN"), get("ID_BAC_SI_KET_LUAN")) {
+        if let Some((did, _)) = tpl.doctors.iter().find(|d| !name.is_empty() && tone_key(&d.1) == tone_key(name)) {
+            if id != did {
+                fix(ic, "F2", id, format!("ID bác sĩ không khớp \"{name}\" - đúng là \"{did}\""), Some(did.clone()));
+            }
+        }
+    }
+
+    // F3: ngày sinh / ngày cấp CCCD so với ngày khám
+    let birth = get("NGAY_SINH").and_then(|(c, v)| parse_date(v).map(|(d, _)| (c, v, d)));
+    if let (Some((c, v, b)), Some(e)) = (birth, exam) {
+        if b > e {
+            fix(c, "F3", v, "Ngày sinh sau ngày khám".into(), None);
+        }
+    }
+    if let Some((c, v, d)) = get("NGAYCAP_CCCD").and_then(|(c, v)| parse_date(v).map(|(d, _)| (c, v, d))) {
+        if birth.is_some_and(|(_, _, b)| d < b && exam.is_none_or(|e| b <= e)) {
+            fix(c, "F3", v, "Ngày cấp CCCD trước ngày sinh".into(), None);
+        } else if exam.is_some_and(|e| d > e) {
+            fix(c, "F3", v, "Ngày cấp CCCD sau ngày khám".into(), None);
+        }
+    }
+
+    // F4: giờ kết thúc sau giờ khám
+    if let (Some(s), Some((ec, ev))) = (get("NGAY_VAO").and_then(|(_, v)| datetime(v)), get("THOI_GIAN_KET_THUC_KHAM")) {
+        if let Some(end) = datetime(ev) {
+            if end <= s {
+                fix(ec, "F4", ev, "Giờ kết thúc khám không sau giờ khám".into(), None);
+            }
+        }
+    }
+
+    // F7: trả lời "Có" thì phải ghi chi tiết
+    for (q, ans, details) in DETAIL_PAIRS {
+        let Some((_, v)) = get(q) else { continue };
+        if v.is_empty() || tone_key(v) != tone_key(ans) {
+            continue;
+        }
+        let cols: Vec<_> = details.iter().filter_map(|d| get(d)).collect();
+        if let Some((dc, _)) = cols.first() {
+            if cols.iter().all(|(_, dv)| dv.is_empty()) {
+                fix(dc, "F7", "", format!("Đã chọn \"{v}\" nhưng bỏ trống \"{}\"", field_name(dc)), None);
+            }
+        }
+    }
+
+    // F8: BMI khớp cân nặng / chiều cao
+    if let (Some((bc, bv)), Some((_, w)), Some((_, h))) = (get("CHI_SO_BMI"), get("CAN_NANG"), get("CHIEU_CAO")) {
+        if let (Some(b), Some(w), Some(h)) = (num(bv), num(w), num(h)) {
+            if h > 0.0 {
+                let calc = w / (h / 100.0).powi(2);
+                if (b - calc).abs() > 0.5 {
+                    fix(bc, "F8", bv, format!("BMI {bv} lệch so với cân nặng / chiều cao (tính được {calc:.2})"), None);
+                }
+            }
+        }
+    }
+
+    // F9: chỉ số ngoài khoảng hợp lý
+    for (code, lo, hi) in RANGES {
+        if let Some((c, v)) = get(code) {
+            if num(v).is_some_and(|x| x < *lo || x > *hi) {
+                fix(c, "F9", v, format!("Giá trị {v} ngoài khoảng hợp lý {lo}-{hi}"), None);
+            }
+        }
+    }
+    if let Some((c, v)) = get("HUYET_AP") {
+        if pair(v, '/').is_some_and(|(s, d)| !(50.0..=260.0).contains(&s) || !(30.0..=160.0).contains(&d)) {
+            fix(c, "F9", v, format!("Huyết áp {v} ngoài khoảng hợp lý (50-260 / 30-160)"), None);
+        }
+    }
+    if let Some((c, v)) = get("MACH") {
+        if pair(v, '-').is_some_and(|(a, b)| ![a, b].iter().all(|x| (30.0..=220.0).contains(x))) {
+            fix(c, "F9", v, format!("Mạch {v} ngoài khoảng hợp lý 30-220"), None);
+        }
+    }
+}
+
+/// F5: số ca khám trùng giờ vượt số bàn khám. Trả về (chỉ số dòng, vấn đề) cho từng ca vượt.
+#[allow(dead_code)] // dùng khi kiểm tra cả file (T7)
+pub fn overlaps(tpl: &Template, rows: &[Vec<String>], lanes: u32) -> Vec<(usize, Found)> {
+    let (Some(sc), Some(ec)) = (tpl.col_by_code("NGAY_VAO"), tpl.col_by_code("THOI_GIAN_KET_THUC_KHAM")) else {
+        return Vec::new();
+    };
+    let mut iv: Vec<(NaiveDateTime, NaiveDateTime, usize)> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| Some((datetime(&r[sc.idx])?, datetime(&r[ec.idx])?, i)))
+        .filter(|(s, e, _)| e > s)
+        .collect();
+    iv.sort();
+    let mut active: Vec<NaiveDateTime> = Vec::new();
+    let mut res = Vec::new();
+    for (s, e, i) in iv {
+        active.retain(|end| *end > s);
+        if active.len() >= lanes.max(1) as usize {
+            res.push((i, found(sc, "F5", &rows[i][sc.idx], format!("Quá {lanes} ca khám cùng lúc (vượt số bàn khám)"))));
+        } else {
+            active.push(e);
         }
     }
     res
@@ -658,5 +829,133 @@ mod tests {
     #[test]
     fn catalog_value_typed_differently_is_fixed_d2() {
         fixed("GIOI_TINH", "nam", "D2", "Nam");
+    }
+
+    // ---- Luật logic giữa các trường F (T5) ----
+
+    /// Dòng hợp lệ đầy đủ, có địa giới / bác sĩ / chỉ số thật lấy từ danh mục của template
+    fn valid_row() -> Vec<String> {
+        let mut r = vec![String::new(); t().columns.len()];
+        let mut set = |code: &str, v: &str| r[col(code).idx] = v.to_string();
+        let (tinh_code, tinh_name) = t().provinces[0].clone();
+        let (_, xa_code, xa_name) = t().wards.iter().find(|w| w.0 == tinh_code).unwrap().clone();
+        let (bs_id, bs_name) = t().doctors[0].clone();
+        set("NGAY_VAO", "07:00 20/11/2026");
+        set("THOI_GIAN_KET_THUC_KHAM", "07:05 20/11/2026");
+        set("HO_TEN", "NGUYỄN VĂN A");
+        set("NGAY_SINH", "15/03/2015");
+        set("SO_CCCD", "012345678901");
+        set("NGAYCAP_CCCD", "01/06/2024");
+        set("TINH_CU_TRU", &tinh_name);
+        set("MATINH_CU_TRU", &tinh_code);
+        set("XA_CU_TRU", &xa_name);
+        set("MAXA_CU_TRU", &xa_code);
+        set("BAC_SI_KET_LUAN", &bs_name);
+        set("ID_BAC_SI_KET_LUAN", &bs_id);
+        set("TSGD_MAC_BENH", "Có");
+        set("TSGD_MA_BENH", "J45");
+        set("CHIEU_CAO", "160");
+        set("CAN_NANG", "60");
+        set("CHI_SO_BMI", "23,44");
+        set("HUYET_AP", "120/80");
+        set("MACH", "60-80");
+        r
+    }
+
+    fn with_v(mut r: Vec<String>, code: &str, v: &str) -> Vec<String> {
+        r[col(code).idx] = v.to_string();
+        r
+    }
+
+    /// Các vấn đề theo luật `rule` của một dòng: (trường, đề xuất sửa)
+    fn rule_hits(r: &[String], rule: &str) -> Vec<(String, Option<String>)> {
+        row(t(), r, exam()).into_iter().filter(|f| f.rule == rule).map(|f| (f.field, f.fix)).collect()
+    }
+
+    #[test]
+    fn valid_full_row_has_no_logic_problems() {
+        let f: Vec<_> = row(t(), &valid_row(), exam()).into_iter().filter(|f| f.rule != "C1").collect();
+        assert!(f.is_empty(), "{f:?}");
+    }
+
+    #[test]
+    fn f1_province_code_must_match_province_name() {
+        let (code, _) = t().provinces[0].clone();
+        let r = with_v(valid_row(), "MATINH_CU_TRU", "99");
+        assert_eq!(rule_hits(&r, "F1"), vec![("MATINH_CU_TRU".to_string(), Some(code))]);
+    }
+
+    #[test]
+    fn f1_ward_code_must_match_ward_name() {
+        let want = valid_row()[col("MAXA_CU_TRU").idx].clone();
+        let r = with_v(valid_row(), "MAXA_CU_TRU", "99999");
+        assert_eq!(rule_hits(&r, "F1"), vec![("MAXA_CU_TRU".to_string(), Some(want))]);
+    }
+
+    #[test]
+    fn f1_ward_from_another_province_cannot_be_fixed_automatically() {
+        let (tinh_code, _) = t().provinces[0].clone();
+        let other = t().wards.iter().find(|w| w.0 != tinh_code && !t().wards.iter().any(|x| x.0 == tinh_code && x.2 == w.2)).unwrap();
+        let r = with_v(valid_row(), "XA_CU_TRU", &other.2);
+        assert_eq!(rule_hits(&r, "F1"), vec![("XA_CU_TRU".to_string(), None)]);
+    }
+
+    #[test]
+    fn f2_doctor_id_must_match_doctor() {
+        let (id, _) = t().doctors[0].clone();
+        let r = with_v(valid_row(), "ID_BAC_SI_KET_LUAN", "0");
+        assert_eq!(rule_hits(&r, "F2"), vec![("ID_BAC_SI_KET_LUAN".to_string(), Some(id))]);
+    }
+
+    #[test]
+    fn f3_birth_date_after_exam_is_error() {
+        let r = with_v(valid_row(), "NGAY_SINH", "01/01/2027");
+        assert_eq!(rule_hits(&r, "F3").len(), 1);
+    }
+
+    #[test]
+    fn f3_cccd_issue_date_must_be_between_birth_and_exam() {
+        assert_eq!(rule_hits(&with_v(valid_row(), "NGAYCAP_CCCD", "01/01/2010"), "F3").len(), 1);
+        assert_eq!(rule_hits(&with_v(valid_row(), "NGAYCAP_CCCD", "01/01/2027"), "F3").len(), 1);
+    }
+
+    #[test]
+    fn f4_end_time_must_be_after_exam_time() {
+        let r = with_v(valid_row(), "THOI_GIAN_KET_THUC_KHAM", "06:59 20/11/2026");
+        assert_eq!(rule_hits(&r, "F4").len(), 1);
+        let r = with_v(valid_row(), "THOI_GIAN_KET_THUC_KHAM", "07:00 20/11/2026");
+        assert_eq!(rule_hits(&r, "F4").len(), 1);
+    }
+
+    #[test]
+    fn f5_concurrent_exams_beyond_lanes_are_warned() {
+        let rows = vec![valid_row(), valid_row(), valid_row()];
+        assert_eq!(overlaps(t(), &rows, 3).len(), 0);
+        let f = overlaps(t(), &rows, 2);
+        assert_eq!(f.len(), 1);
+        assert_eq!((f[0].0, f[0].1.rule), (2, "F5"));
+        let later = with_v(with_v(valid_row(), "NGAY_VAO", "07:05 20/11/2026"), "THOI_GIAN_KET_THUC_KHAM", "07:10 20/11/2026");
+        assert_eq!(overlaps(t(), &[valid_row(), later], 1).len(), 0);
+    }
+
+    #[test]
+    fn f7_answer_yes_requires_detail_field() {
+        let r = with_v(valid_row(), "TSGD_MA_BENH", "");
+        assert_eq!(rule_hits(&r, "F7"), vec![("TSGD_MA_BENH".to_string(), None)]);
+        let r = with_v(with_v(valid_row(), "TSGD_MAC_BENH", "Không"), "TSGD_MA_BENH", "");
+        assert!(rule_hits(&r, "F7").is_empty());
+    }
+
+    #[test]
+    fn f8_bmi_must_match_weight_and_height() {
+        let r = with_v(valid_row(), "CHI_SO_BMI", "30");
+        assert_eq!(rule_hits(&r, "F8").len(), 1);
+    }
+
+    #[test]
+    fn f9_vital_signs_outside_plausible_range_are_warned() {
+        assert_eq!(rule_hits(&with_v(valid_row(), "CHIEU_CAO", "1600"), "F9").len(), 1);
+        assert_eq!(rule_hits(&with_v(valid_row(), "HUYET_AP", "300/80"), "F9").len(), 1);
+        assert_eq!(rule_hits(&with_v(valid_row(), "MACH", "10-80"), "F9").len(), 1);
     }
 }
