@@ -123,7 +123,7 @@ T13 GUI: trang kiểm tra (cần T8)
 - [x] `cargo test` pass, có 11 test mới cho `convert`
 - [x] Test không dùng dữ liệu thật
 
-#### Task 2: Tách bộ luật ra `validate.rs`
+#### Task 2: Tách bộ luật ra `validate.rs` ✔
 **Mô tả:** chuyển các luật hiện nằm trong `convert.rs` sang `validate.rs`:
 - chuẩn hoá và kiểm tra từng ô: in hoa, CCCD, ngày, danh mục;
 - kiểm tra theo dòng: bắt buộc, tuổi, giám hộ trùng, địa chỉ;
@@ -132,8 +132,8 @@ T13 GUI: trang kiểm tra (cần T8)
 Hàm luật nhận dữ liệu **theo cột của template**, nên dùng lại được cho file import. `convert` gọi lại các luật này.
 
 **Tiêu chí nghiệm thu:**
-- [ ] 11 test của T1 pass, không sửa kỳ vọng
-- [ ] Chạy `--cli` trên file thật vẫn ra **8783 cảnh báo**, bảng tóm tắt giống hệt trước
+- [x] 11 test của T1 pass, không sửa kỳ vọng
+- [x] Chạy `--cli` trên file thật vẫn ra **8783 cảnh báo**, bảng tóm tắt giống hệt trước
 
 **Phụ thuộc:** T1 | **File:** `src/validate.rs`, `src/convert.rs`, `src/main.rs` | **Cỡ:** M
 

@@ -3,9 +3,10 @@
 use crate::normalize::{admin_key, code_key, is_digits, nfc_lower, tone_key};
 use crate::source::{title_key, Source};
 use crate::template::{Group, Template};
+use crate::validate::{self, D_FMT};
 use crate::xlsx::col_letter;
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Interval {
@@ -78,7 +79,6 @@ pub struct Output {
 }
 
 pub const DT_FMT: &str = "%H:%M %d/%m/%Y";
-const D_FMT: &str = "%d/%m/%Y";
 
 pub fn parse_date(s: &str) -> Option<(NaiveDate, Option<NaiveTime>)> {
     let s = s.trim();
@@ -247,7 +247,6 @@ pub fn build_mapping(src: &Source, tpl: &Template) -> (HashMap<usize, usize>, Ve
     (map, entries, unmapped)
 }
 
-const UPPER_FIELDS: &[&str] = &["HO_TEN", "NGUOI_GIAM_HO", "HO_TEN_NGUOI_DI_CUNG"];
 const SPECIAL: &[&str] = &["NGAY_VAO", "TINH_CU_TRU", "MATINH_CU_TRU", "XA_CU_TRU", "MAXA_CU_TRU", "BAC_SI_KET_LUAN", "ID_BAC_SI_KET_LUAN", "THOI_GIAN_KET_THUC_KHAM"];
 
 struct Geo {
@@ -420,39 +419,9 @@ pub fn convert(src: &Source, tpl: &Template, opt: &Options) -> Output {
             if raw.is_empty() {
                 continue;
             }
-            let mut v = raw.to_string();
-            let code = col.code.as_str();
-            let field = if code.is_empty() { col.title.as_str() } else { code };
-            if UPPER_FIELDS.contains(&code) {
-                v = nfc_lower(&v).to_uppercase();
-            }
-            if code.starts_with("SO_CCCD") {
-                let clean: String = v.chars().filter(|c| !c.is_whitespace()).collect();
-                let clean = clean.strip_suffix(".0").unwrap_or(&clean).to_string();
-                v = if is_digits(&clean) && clean.len() == 11 { format!("0{clean}") } else { clean };
-                if !(is_digits(&v) && (v.len() == 12 || v.len() == 9)) {
-                    push(&mut issues, Level::CanhBao, Some(t), field, raw, "Số CCCD/định danh không đủ 12 số (hoặc 9 số CMND)".into());
-                }
-            }
-            let hint_l = col.hint.to_uppercase();
-            let is_date = matches!(code, "NGAY_SINH" | "NGAYCAP_CCCD") || (hint_l.contains("DD/MM/YYYY") && !hint_l.contains("HH:MM"));
-            if is_date {
-                match parse_date(&v) {
-                    Some((d, _)) => v = d.format(D_FMT).to_string(),
-                    None => push(&mut issues, Level::CanhBao, Some(t), field, raw, "Ngày không đúng định dạng DD/MM/YYYY".into()),
-                }
-            }
-            if let Some(list) = &col.list {
-                match list.resolve(&v) {
-                    Some(x) => v = x,
-                    None => {
-                        let mut sample: Vec<&str> = list.items.iter().take(6).map(|s| s.as_str()).collect();
-                        if list.items.len() > 6 {
-                            sample.push("...");
-                        }
-                        push(&mut issues, Level::CanhBao, Some(t), field, raw, format!("Giá trị không có trong danh mục ({})", sample.join(", ")));
-                    }
-                }
+            let (v, found) = validate::cell(col, raw);
+            for f in found {
+                push(&mut issues, f.level, Some(f.col), &f.field, &f.value, f.msg);
             }
             out[t] = v;
         }
@@ -545,79 +514,28 @@ pub fn convert(src: &Source, tpl: &Template, opt: &Options) -> Output {
             }
         }
 
-        // Trường bắt buộc
-        for col in &tpl.columns {
-            if col.required && out[col.idx].trim().is_empty() {
-                let field = if col.code.is_empty() { &col.title } else { &col.code };
-                if col.code == "NGAY_VAO" {
-                    continue; // đã báo ở trên
-                }
-                push(&mut issues, Level::CanhBao, Some(col.idx), field, "", format!("Thiếu trường bắt buộc: {}", col.title.trim_end_matches('*').trim()));
-            }
-        }
-
-        // Tuổi so với nhóm template
-        if let (Some(c), Some(exam)) = (col_of("NGAY_SINH"), times[ri].map(|t| t.0.date()).or(exam_dates[ri])) {
-            if let Some((b, _)) = parse_date(&out[c]) {
-                let age = age_at(b, exam);
-                if !tpl.group.age_ok(age) {
-                    push(&mut issues, Level::CanhBao, Some(c), "NGAY_SINH", &out[c],
-                        format!("{age} tuổi tại ngày khám - không thuộc nhóm \"{}\" (đúng nhóm: {})", tpl.group.label(), Group::for_age(age).label()));
-                }
-            }
-        }
-
-        // Người giám hộ trùng chính người khám
-        for (a, b, what) in [
-            ("HO_TEN", "NGUOI_GIAM_HO", "Tên người giám hộ trùng tên người khám"),
-            ("HO_TEN", "HO_TEN_NGUOI_DI_CUNG", "Tên người đi cùng trùng tên trẻ"),
-            ("SO_CCCD", "SO_CCCD_NGH", "CCCD người giám hộ trùng CCCD người khám"),
-            ("SO_CCCD", "SO_CCCD_NGUOI_DI_CUNG", "CCCD người đi cùng trùng CCCD của trẻ"),
-        ] {
-            if let (Some(ca), Some(cb)) = (col_of(a), col_of(b)) {
-                if !out[ca].is_empty() && nfc_lower(&out[ca]) == nfc_lower(&out[cb]) {
-                    push(&mut issues, Level::CanhBao, Some(cb), b, &out[cb], what.into());
-                }
-            }
-        }
-
-        // Địa chỉ nghi lỗi
-        if let Some(c) = col_of("DIA_CHI") {
-            let re = regex::Regex::new(r"^\s*\d+\s*-\s*.+;\s*\d+\s*$").unwrap();
-            if re.is_match(&out[c]) {
-                push(&mut issues, Level::CanhBao, Some(c), "DIA_CHI", &out[c], "Địa chỉ có vẻ bị nhập nhầm (giống mã đối tượng)".into());
-            }
+        let exam = times[ri].map(|t| t.0.date()).or(exam_dates[ri]);
+        for f in validate::row(tpl, &out, exam) {
+            push(&mut issues, f.level, Some(f.col), &f.field, &f.value, f.msg);
         }
 
         rows_out.push(out);
     }
 
     // CCCD trùng trong file
-    if let Some(c) = col_of("SO_CCCD") {
-        let mut seen: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        for (i, r) in rows_out.iter().enumerate() {
-            if !r[c].is_empty() {
-                seen.entry(r[c].clone()).or_default().push(i);
-            }
-        }
-        for (v, idxs) in seen {
-            if idxs.len() > 1 {
-                for &i in &idxs {
-                    let others: Vec<String> = idxs.iter().filter(|&&j| j != i).map(|&j| src.rows[j].excel_row.to_string()).collect();
-                    let name_col = col_of("HO_TEN");
-                    issues.push(Issue {
-                        level: Level::CanhBao,
-                        src_row: Some(src.rows[i].excel_row),
-                        tt: Some(i + 1),
-                        ho_ten: name_col.map(|n| rows_out[i][n].clone()).unwrap_or_default(),
-                        column: col_letter(c),
-                        field: "SO_CCCD".into(),
-                        value: format!("{v} (trùng dòng nguồn {})", others.join(", ")),
-                        msg: "CCCD trùng với hồ sơ khác trong file".into(),
-                    });
-                }
-            }
-        }
+    let name_col = col_of("HO_TEN");
+    for d in validate::duplicate_cccd(tpl, &rows_out) {
+        let others: Vec<String> = d.others.iter().map(|&j| src.rows[j].excel_row.to_string()).collect();
+        issues.push(Issue {
+            level: Level::CanhBao,
+            src_row: Some(src.rows[d.row].excel_row),
+            tt: Some(d.row + 1),
+            ho_ten: name_col.map(|n| rows_out[d.row][n].clone()).unwrap_or_default(),
+            column: col_letter(d.col),
+            field: "SO_CCCD".into(),
+            value: format!("{} (trùng dòng nguồn {})", d.value, others.join(", ")),
+            msg: "CCCD trùng với hồ sơ khác trong file".into(),
+        });
     }
 
     issues.sort_by_key(|i| (i.src_row.unwrap_or(0), i.level));

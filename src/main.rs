@@ -7,6 +7,7 @@ mod normalize;
 mod report;
 mod source;
 mod template;
+mod validate;
 mod writer;
 mod xlsx;
 #[cfg(test)]

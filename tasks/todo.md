@@ -1,7 +1,7 @@
 # Todo
 
 - [x] T1 Khởi tạo git + test chốt hành vi chuyển đổi
-- [ ] T2 Tách bộ luật ra validate.rs
+- [x] T2 Tách bộ luật ra validate.rs
 - [ ] T3 Bảng luật + mức Lỗi/Cảnh báo
 - [ ] T4 Luật định dạng theo template (E)
 - [ ] T5 Luật logic giữa các trường (F)
