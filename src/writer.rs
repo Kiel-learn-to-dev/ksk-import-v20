@@ -1,7 +1,7 @@
 //! Ghi file kết quả: chép nguyên template, chỉ thay phần dữ liệu của sheet chính.
 
 use crate::template::Template;
-use crate::xlsx::{col_letter, xml_escape};
+use crate::xlsx::{col_letter, shift_formula_rows, xml_escape};
 use regex::Regex;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -46,7 +46,16 @@ fn build_sheet_xml(tpl: &Template, rows: &[Vec<String>]) -> Result<String, Strin
             let v = row.get(c).map(|s| s.as_str()).unwrap_or("");
             let style = tpl.columns[c].style.as_ref().map(|s| format!(" s=\"{s}\"")).unwrap_or_default();
             let cref = format!("{}{r}", col_letter(c));
-            if v.is_empty() {
+            if let Some(f) = &tpl.columns[c].formula {
+                // cột template có công thức (mã tỉnh, mã xã, ID bác sĩ...): giữ công thức, dời theo dòng;
+                // giá trị app đã tính ghi làm giá trị lưu sẵn để chương trình đọc không tính công thức vẫn thấy
+                let f = xml_escape(&shift_formula_rows(f, r as i64 - 4));
+                if v.is_empty() {
+                    out.push_str(&format!("<c r=\"{cref}\"{style}><f>{f}</f></c>"));
+                } else {
+                    out.push_str(&format!("<c r=\"{cref}\"{style} t=\"str\"><f>{f}</f><v>{}</v></c>", xml_escape(v)));
+                }
+            } else if v.is_empty() {
                 if !style.is_empty() {
                     out.push_str(&format!("<c r=\"{cref}\"{style}/>"));
                 }
@@ -109,4 +118,44 @@ pub fn write(tpl: &Template, rows: &[Vec<String>], out_path: &Path) -> Result<()
         let _ = std::fs::remove_file(&tmp);
         format!("Không ghi được {} (file đang mở trong Excel?): {e}", out_path.display())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::check::check;
+    use crate::import_file::read;
+    use crate::template::Group;
+    use crate::testutil::{templates, tpl, valid_row, Tmp};
+
+    #[test]
+    fn formula_columns_of_template_keep_formula_shifted_per_row_with_cached_value() {
+        let t = tpl(Group::Tu6Den18);
+        let rows = vec![valid_row(), valid_row()];
+        let out = Tmp::new("writer_formula");
+        write(t, &rows, &out.0).unwrap();
+        let xml = crate::xlsx::read_zip_text(&out.0, &t.sheet_path).unwrap();
+        let cols: Vec<_> = t.columns.iter().filter(|c| c.formula.is_some()).collect();
+        assert!(cols.iter().any(|c| c.code == "ID_BAC_SI_KET_LUAN"), "template phải có công thức ở ID bác sĩ");
+        for c in &cols {
+            let l = col_letter(c.idx);
+            for (i, r) in [4usize, 5].iter().enumerate() {
+                let f = xml_escape(&shift_formula_rows(c.formula.as_ref().unwrap(), *r as i64 - 4));
+                let want = format!("<c r=\"{l}{r}\"");
+                let at = xml.find(&want).unwrap_or_else(|| panic!("thiếu ô {l}{r}"));
+                let cell = &xml[at..at + xml[at..].find("</c>").unwrap()];
+                assert!(cell.contains(&format!("<f>{f}</f>")), "{l}{r}: {cell}");
+                assert!(cell.contains(&format!("<v>{}</v>", xml_escape(&rows[i][c.idx]))), "{l}{r}: {cell}");
+            }
+        }
+        // dòng 5 tham chiếu ô dòng 5
+        let id = t.col_by_code("ID_BAC_SI_KET_LUAN").unwrap();
+        let bs = col_letter(t.col_by_code("BAC_SI_KET_LUAN").unwrap().idx);
+        assert!(shift_formula_rows(id.formula.as_ref().unwrap(), 1).contains(&format!("{bs}5")));
+        // đọc lại: giá trị vẫn đúng, công thức ở cột template có công thức không bị báo B3
+        let f = read(&out.0, templates()).unwrap();
+        let res = check(&f, templates(), 1);
+        assert!(res.ready, "{:?}", res.issues);
+        assert_eq!(res.values[1][id.idx], rows[1][id.idx]);
+    }
 }

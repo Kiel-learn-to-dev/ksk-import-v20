@@ -524,6 +524,60 @@ pub fn overlaps(tpl: &Template, rows: &[Vec<String>], lanes: u32) -> Vec<(usize,
     res
 }
 
+/// Thời lượng ca mặc định khi file không có ca nào hợp lệ để tham khảo (phút)
+pub const DEFAULT_EXAM_MINUTES: i64 = 4;
+
+/// Thời lượng ca tiêu biểu của file: trung vị (kết thúc - bắt đầu) của các dòng hợp lệ, 1-240 phút.
+fn typical_minutes(rows: &[Vec<String>], sc: usize, ec: usize) -> i64 {
+    let mut d: Vec<i64> = rows
+        .iter()
+        .filter_map(|r| Some((datetime(&r[ec])? - datetime(&r[sc])?).num_minutes()))
+        .filter(|m| (1..=240).contains(m))
+        .collect();
+    d.sort_unstable();
+    d.get(d.len() / 2).copied().unwrap_or(DEFAULT_EXAM_MINUTES)
+}
+
+/// Giờ trong chuỗi ("07:05", "7h05", "7.05", "07:05:00 20-11-26"...).
+fn time_in(s: &str) -> Option<chrono::NaiveTime> {
+    static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:^|\D)(\d{1,2})\s*[:hHgG.]\s*(\d{2})(?:\D|$)").unwrap());
+    let c = RE.captures(s)?;
+    chrono::NaiveTime::from_hms_opt(c[1].parse().ok()?, c[2].parse().ok()?, 0)
+}
+
+/// E1 / F4 của THOI_GIAN_KET_THUC_KHAM: giờ kết thúc sai định dạng hoặc không sau giờ khám
+/// -> đề xuất giờ đúng dựa vào giờ khám (NGAY_VAO) của chính dòng đó:
+/// - còn đọc được giờ (ví dụ "07:05", "7h05") và giờ đó sau giờ khám, cách không quá 240 phút: lấy giờ đó, ngày khám;
+/// - không thì: giờ khám + thời lượng ca tiêu biểu của file.
+/// Trả về (chỉ số dòng, luật, giá trị đề xuất). Dòng thiếu / sai giờ khám hoặc ô kết thúc trống thì bỏ qua.
+pub fn end_time_fixes(tpl: &Template, rows: &[Vec<String>]) -> Vec<(usize, &'static str, String)> {
+    let (Some(sc), Some(ec)) = (tpl.col_by_code("NGAY_VAO"), tpl.col_by_code("THOI_GIAN_KET_THUC_KHAM")) else {
+        return Vec::new();
+    };
+    let (sc, ec) = (sc.idx, ec.idx);
+    let dur = chrono::Duration::minutes(typical_minutes(rows, sc, ec));
+    let mut out = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
+        let (Some(start), raw) = (datetime(&r[sc]), r[ec].trim()) else { continue };
+        if raw.is_empty() {
+            continue;
+        }
+        let rule = match datetime(raw) {
+            Some(end) if end > start => continue,
+            Some(_) => "F4",
+            None => "E1",
+        };
+        let by_time = (rule == "E1")
+            .then(|| time_in(raw))
+            .flatten()
+            .map(|t| start.date().and_time(t))
+            .filter(|e| *e > start && (*e - start).num_minutes() <= 240);
+        let end = by_time.unwrap_or(start + dur);
+        out.push((i, rule, end.format(DT_FMT).to_string()));
+    }
+    out
+}
+
 /// Một dòng có CCCD trùng với các dòng khác trong file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Duplicate {
@@ -855,6 +909,35 @@ mod tests {
     }
 
     /// Các vấn đề theo luật `rule` của một dòng: (trường, đề xuất sửa)
+    #[test]
+    fn end_time_suggested_from_exam_time() {
+        let end = |v: &str| with_v(valid_row(), "THOI_GIAN_KET_THUC_KHAM", v);
+        let rows = vec![
+            valid_row(),                                                         // 07:00-07:05: ca tiêu biểu 5 phút
+            end("7h12"),                                                         // còn đọc được giờ -> 07:12
+            end("20/11/2026"),                                                   // thiếu giờ -> 07:00 + 5
+            end("abc"),                                                          // không đọc được -> 07:00 + 5
+            end("06:59 20/11/2026"),                                             // F4: trước giờ khám -> 07:00 + 5
+            end("06:30"),                                                        // giờ trước giờ khám -> 07:00 + 5
+            end(""),                                                             // trống: không đoán
+            with_v(end("xyz"), "NGAY_VAO", "abc"),                               // giờ khám sai: không đoán
+        ];
+        let s = |x: &str| x.to_string();
+        assert_eq!(
+            end_time_fixes(t(), &rows),
+            vec![
+                (1, "E1", s("07:12 20/11/2026")),
+                (2, "E1", s("07:05 20/11/2026")),
+                (3, "E1", s("07:05 20/11/2026")),
+                (4, "F4", s("07:05 20/11/2026")),
+                (5, "E1", s("07:05 20/11/2026")),
+            ]
+        );
+        // không có ca hợp lệ nào: dùng thời lượng mặc định
+        let one = vec![end("abc")];
+        assert_eq!(end_time_fixes(t(), &one)[0].2, format!("07:0{DEFAULT_EXAM_MINUTES} 20/11/2026"));
+    }
+
     fn rule_hits(r: &[String], rule: &str) -> Vec<(String, Option<String>)> {
         row(t(), r, exam()).into_iter().filter(|f| f.rule == rule).map(|f| (f.field, f.fix)).collect()
     }

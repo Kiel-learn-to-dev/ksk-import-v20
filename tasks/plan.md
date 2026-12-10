@@ -63,7 +63,7 @@ Ký hiệu: **L** = Lỗi (chặn import), **CB** = Cảnh báo, **TĐ** = sửa
 - D2. Giá trị đúng nhưng khác chính tả hoặc nhập bằng mã (`1` → `Có`, `nam` → `Nam`) → L, TĐ.
 
 ### E. Định dạng theo hướng dẫn của template
-- E1. `NGAY_VAO`, `THOI_GIAN_KET_THUC_KHAM` không theo `HH:mm DD/MM/YYYY` → L (TĐ nếu đọc được ngày giờ ở dạng khác).
+- E1. `NGAY_VAO`, `THOI_GIAN_KET_THUC_KHAM` không theo `HH:mm DD/MM/YYYY` → L (TĐ nếu đọc được ngày giờ ở dạng khác). Riêng `THOI_GIAN_KET_THUC_KHAM` không đọc được: TĐ theo giờ khám của dòng (còn đọc được giờ như `7h05` thì lấy giờ đó + ngày khám; không thì giờ khám + thời lượng ca tiêu biểu của file, mặc định 4 phút) — yêu cầu người dùng 10/12/2026.
 - E2. `NGAY_SINH`, `NGAYCAP_CCCD` không theo `DD/MM/YYYY` → L (TĐ tương tự).
 - E3. Họ tên không in hoa (`HO_TEN`, `NGUOI_GIAM_HO`, `HO_TEN_NGUOI_DI_CUNG`) → L, TĐ.
 - E4. CCCD / mã định danh không đủ 12 số (hoặc 9 số CMND): `SO_CCCD`, `SO_CCCD_NGH`, `SO_CCCD_NGUOI_DI_CUNG` → L.
@@ -81,7 +81,7 @@ Ký hiệu: **L** = Lỗi (chặn import), **CB** = Cảnh báo, **TĐ** = sửa
 - F1. Mã tỉnh không khớp tên tỉnh; xã không thuộc tỉnh; mã xã không khớp tên xã → L, TĐ (điền lại từ danh mục).
 - F2. `ID_BAC_SI_KET_LUAN` không khớp bác sĩ → L, TĐ.
 - F3. Ngày sinh sau ngày khám; ngày cấp CCCD trước ngày sinh hoặc sau ngày khám → L.
-- F4. Giờ kết thúc khám không sau giờ khám → L, TĐ (bằng xếp giờ).
+- F4. Giờ kết thúc khám không sau giờ khám → L, TĐ (bằng xếp giờ; không xếp giờ thì giờ khám + thời lượng ca tiêu biểu).
 - F5. Số ca trùng giờ trong cùng ngày vượt số bàn khám → CB, TĐ (bằng xếp giờ).
 - F6. Tuổi tại ngày khám không thuộc nhóm của template → CB (luật đã có).
 - F7. Chọn "Có" nhưng bỏ trống trường chi tiết đi kèm → CB. Các cặp:

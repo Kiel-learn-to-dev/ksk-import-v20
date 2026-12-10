@@ -36,6 +36,83 @@ pub fn parse_cell_ref(r: &str) -> Option<(usize, usize)> {
     Some((col_index(l)?, d.parse().ok()?))
 }
 
+/// Dời công thức theo dòng như khi kéo công thức xuống trong Excel: tham chiếu ô có dòng tương đối
+/// (`J4`, `$J4`) cộng thêm `delta`; dòng tuyệt đối (`$A$1`, `A$1`), chữ trong "..." và tên sheet '...'
+/// giữ nguyên. Tên hàm có số (`LOG10(`) không bị coi là ô.
+pub fn shift_formula_rows(f: &str, delta: i64) -> String {
+    let b = f.as_bytes();
+    let mut out = String::with_capacity(f.len() + 8);
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'"' || c == b'\'' {
+            // chuỗi / tên sheet: chép tới dấu đóng ("" hoặc '' là ký tự thoát)
+            let start = i;
+            i += 1;
+            while i < b.len() {
+                if b[i] == c {
+                    if i + 1 < b.len() && b[i + 1] == c {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&f[start..i]);
+            continue;
+        }
+        let prev_word = i > 0 && (b[i - 1].is_ascii_alphanumeric() || matches!(b[i - 1], b'_' | b'.' | b'$'));
+        if !prev_word && (c == b'$' || c.is_ascii_uppercase()) {
+            // thử đọc [$]COL[$]ROW
+            let mut j = i;
+            if b[j] == b'$' {
+                j += 1;
+            }
+            let ls = j;
+            while j < b.len() && b[j].is_ascii_uppercase() && j - ls < 3 {
+                j += 1;
+            }
+            let le = j;
+            let abs_row = j < b.len() && b[j] == b'$';
+            if abs_row {
+                j += 1;
+            }
+            let ds = j;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            let is_ref = le > ls
+                && j > ds
+                && !(j < b.len() && (b[j].is_ascii_alphanumeric() || matches!(b[j], b'_' | b'(' | b'.')));
+            if is_ref {
+                if abs_row {
+                    out.push_str(&f[i..j]);
+                } else {
+                    let row: i64 = f[ds..j].parse().unwrap_or(0);
+                    out.push_str(&f[i..ds]);
+                    out.push_str(&(row + delta).max(1).to_string());
+                }
+                i = j;
+                continue;
+            }
+            // không phải ô: chép cả cụm chữ để không cắt giữa tên hàm / tên sheet
+            let mut k = i + 1;
+            while k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'_') {
+                k += 1;
+            }
+            out.push_str(&f[i..k]);
+            i = k;
+            continue;
+        }
+        let ch = f[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 pub fn xml_unescape(s: &str) -> String {
     s.replace("&lt;", "<")
         .replace("&gt;", ">")
@@ -166,5 +243,23 @@ mod tests {
         assert_eq!(col_letter(71), "BT");
         assert_eq!(col_index("BT"), Some(71));
         assert_eq!(parse_cell_ref("$B$9"), Some((1, 9)));
+    }
+
+    #[test]
+    fn shift_formula_like_fill_down() {
+        let s = |f: &str| shift_formula_rows(f, 3);
+        // công thức thật của template
+        assert_eq!(
+            s("INDEX(dmkhac!$BK$1:$BK$108, MATCH(CW4, dmkhac!$BL$1:$BL$108, 0))"),
+            "INDEX(dmkhac!$BK$1:$BK$108, MATCH(CW7, dmkhac!$BL$1:$BL$108, 0))"
+        );
+        assert_eq!(
+            s("LOOKUP(2, 1/((dmxa!$A$1:$A$8322=K4)*(TRIM(dmxa!$C$1:$C$8322)=TRIM(L4))), dmxa!$B$1:$B$8322)"),
+            "LOOKUP(2, 1/((dmxa!$A$1:$A$8322=K7)*(TRIM(dmxa!$C$1:$C$8322)=TRIM(L7))), dmxa!$B$1:$B$8322)"
+        );
+        assert_eq!(s("$J4&J$4&A1:B2"), "$J7&J$4&A4:B5");
+        // chuỗi, tên sheet có dấu nháy, tên hàm có số: giữ nguyên
+        assert_eq!(s("\"A4\"&'KQ 4'!A4&LOG10(B4)"), "\"A4\"&'KQ 4'!A7&LOG10(B7)");
+        assert_eq!(shift_formula_rows("SUM(A4:A5)", 0), "SUM(A4:A5)");
     }
 }

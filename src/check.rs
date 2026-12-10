@@ -215,6 +215,15 @@ fn rows(file: &ImportFile, tpl: &Template, lanes: u32, issues: &mut Vec<Issue>) 
     for (i, f) in validate::overlaps(tpl, &values, lanes) {
         push(&mut found, i, f);
     }
+    // giờ kết thúc khám sai định dạng / không sau giờ khám: đề xuất sửa theo giờ khám
+    if let Some(ec) = tpl.col_by_code("THOI_GIAN_KET_THUC_KHAM").map(|c| c.idx) {
+        for (i, rule, new) in validate::end_time_fixes(tpl, &values) {
+            for (_, _, is) in found.iter_mut().filter(|(_, c, is)| *c == ec && is.at == Some((i, ec)) && is.rule == rule && is.fix.is_none()) {
+                is.msg = format!("{} - sửa theo giờ khám thành \"{new}\"", is.msg);
+                is.fix = Some(new.clone());
+            }
+        }
+    }
 
     found.sort_by_key(|(r, c, _)| (*r, file.col_of[*c].unwrap_or(usize::MAX)));
     issues.extend(found.into_iter().map(|(_, _, i)| i));

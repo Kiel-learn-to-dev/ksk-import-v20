@@ -159,11 +159,13 @@ pub fn fix(file: &ImportFile, templates: &[Template], res: &CheckResult, fo: &Fi
     }
     let tpl = &templates[ti];
 
-    // Mức ô (B, G, E, D2): đã có trong giá trị chuẩn hoá. Mức dòng (F1, F2): áp đề xuất.
+    // Mức ô (B, G, E, D2): đã có trong giá trị chuẩn hoá. Mức dòng (F1, F2, F4) và giờ kết thúc
+    // khám sai định dạng (E1, đề xuất theo giờ khám): áp đề xuất.
+    let end_col = tpl.col_by_code("THOI_GIAN_KET_THUC_KHAM").map(|c| c.idx);
     let mut values = res.values.clone();
     for i in &res.issues {
         if let (Some(v), Some((r, c))) = (&i.fix, i.at) {
-            if i.rule.starts_with('F') && validate::rule(i.rule).fixable {
+            if (i.rule.starts_with('F') || (i.rule == "E1" && Some(c) == end_col)) && validate::rule(i.rule).fixable {
                 values[r][c] = v.clone();
             }
         }
@@ -363,6 +365,33 @@ mod tests {
         let r = fix(&f, templates(), &before, &FixOptions { schedule: Some((sched, mode)), ..FixOptions::lanes(1) }).unwrap();
         let out = Tmp(r.out_file.clone());
         (before, r, tmp, out)
+    }
+
+    #[test]
+    fn bad_end_time_fixed_from_exam_time_without_rescheduling() {
+        let set = |v: &str| {
+            let mut r = valid_row();
+            r[idx("THOI_GIAN_KET_THUC_KHAM")] = v.to_string();
+            r[idx("NGAY_VAO")] = "08:00 20/11/2026".into();
+            r
+        };
+        let rows = vec![valid_row(), set("8h03"), set("20/11/2026"), set("07:30 20/11/2026")];
+        let tmp = Tmp::new("fix_end_time");
+        crate::writer::write(t(), &rows, &tmp.0).unwrap();
+        let f = read(&tmp.0, templates()).unwrap();
+        let before = check(&f, templates(), 1);
+        let e = idx("THOI_GIAN_KET_THUC_KHAM");
+        let sug: Vec<_> = before.issues.iter().filter(|i| i.at.is_some_and(|a| a.1 == e)).map(|i| (i.rule, i.fix.clone())).collect();
+        let s = |x: &str| Some(x.to_string());
+        assert_eq!(sug, vec![("E1", s("08:03 20/11/2026")), ("E1", s("08:05 20/11/2026")), ("F4", s("08:05 20/11/2026"))]);
+        let r = fix(&f, templates(), &before, &FixOptions::lanes(1)).unwrap();
+        let _out = Tmp(r.out_file.clone());
+        let bad: Vec<_> = r.after.issues.iter().filter(|i| matches!(i.rule, "E1" | "F4")).collect();
+        assert!(bad.is_empty(), "{bad:?}");
+        // giờ khám giữ nguyên
+        assert!(r.after.values[1..].iter().all(|v| v[idx("NGAY_VAO")] == "08:00 20/11/2026"));
+        assert_eq!(r.after.values[1][e], "08:03 20/11/2026");
+        assert!(r.changes.iter().any(|c| c.cell == at("THOI_GIAN_KET_THUC_KHAM", 6) && c.rules.contains("E1")));
     }
 
     fn rules_at(r: &CheckResult, code: &str) -> Vec<(&'static str, usize)> {
