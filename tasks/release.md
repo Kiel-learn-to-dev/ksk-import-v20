@@ -19,5 +19,6 @@
 3. Tên file đính kèm phải đúng `KSK-import-V20.exe` (khớp `update::ASSET`).
 
 ## Lưu ý
+- Proxy đòi đăng nhập (mã 407): lần kiểm tra lúc mở im lặng; nút kiểm tra báo lỗi và mời mở trang tải về.
 - Máy đang dùng bản trước v0.2.0 chưa có tính năng cập nhật: phải chép v0.2.0 bằng tay một lần.
 - Repo public: không đưa dữ liệu người khám thật vào repo (`.gitignore` đã loại `*.xlsx`).
