@@ -133,7 +133,21 @@ pub fn clean_spaces(s: &str) -> String {
 
 static RE_NUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d+)(?:([.,])(\d+))?$").unwrap());
 static RE_BP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{2,3}/\d{2,3}$").unwrap());
-static RE_PULSE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{2,3}-\d{2,3}$").unwrap());
+static RE_PULSE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(\d{1,3})(?:[.,]0+)?(?:\s*[-–—−]\s*(\d{1,3})(?:[.,]0+)?)?\s*(?:l/p|l/ph|lần/phút|lần/ph|nhịp/phút|bpm|ck/ph|ck/phút)?\.?$").unwrap()
+});
+
+/// Mạch -> một số nguyên. Đọc được: "80", "80.0", "80 l/p", "80 lần/phút";
+/// khoảng cũ "75-85" / "75 - 85" (dạng app từng ghi) -> trung bình 80. Còn lại None.
+fn pulse(v: &str) -> Option<u32> {
+    let c = RE_PULSE.captures(v.trim())?;
+    let a: u32 = c[1].parse().ok()?;
+    let n = match c.get(2) {
+        Some(b) => (a + b.as_str().parse::<u32>().ok()?).div_ceil(2),
+        None => a,
+    };
+    (n > 0).then_some(n)
+}
 static RE_ICD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z]\d{2}(\.[0-9A-Z]{1,4})?$").unwrap());
 
 /// Chuẩn hoá và kiểm tra giá trị một ô theo cột template (luật B1, D1, D2, E1-E11, G1).
@@ -239,20 +253,16 @@ pub fn cell(col: &Column, raw: &str) -> (String, Vec<Found>) {
             }
         }
         Kind::Pulse => {
-            let mut c: String = v.chars().filter(|c| !c.is_whitespace()).map(|c| if matches!(c, '–' | '—' | '−') { '-' } else { c }).collect();
-            // Chỉ điền 1 số: lấy ±5 thành khoảng số-số.
-            if let Ok(n) = c.parse::<u32>() {
-                c = format!("{}-{}", n.saturating_sub(5), n + 5);
-            }
-            if RE_PULSE.is_match(&c) {
-                // dạng chuẩn: "số - số" (có dấu cách hai bên gạch nối)
-                let c = c.replacen('-', " - ", 1);
-                if c != v {
-                    out.push(fixed(col, "E9", raw, &c, "Mạch phải theo dạng số - số"));
-                    v = c;
+            // Mạch là MỘT số nguyên (lần/phút), ví dụ 80.
+            match pulse(&v) {
+                Some(n) => {
+                    let c = n.to_string();
+                    if c != v {
+                        out.push(fixed(col, "E9", raw, &c, "Mạch phải là một số (lần/phút)"));
+                        v = c;
+                    }
                 }
-            } else {
-                out.push(found(col, "E9", raw, "Mạch phải theo dạng số - số, ví dụ 60 - 80"));
+                None => out.push(found(col, "E9", raw, "Mạch phải là một số (lần/phút), ví dụ 80")),
             }
         }
         k @ (Kind::ProvinceCode | Kind::WardCode) => {
@@ -494,7 +504,7 @@ fn logic(tpl: &Template, out: &[String], exam: Option<NaiveDate>, res: &mut Vec<
         }
     }
     if let Some((c, v)) = get("MACH") {
-        if pair(v, '-').is_some_and(|(a, b)| ![a, b].iter().all(|x| (30.0..=220.0).contains(x))) {
+        if num(v).is_some_and(|x| !(30.0..=220.0).contains(&x)) {
             fix(c, "F9", v, format!("Mạch {v} ngoài khoảng hợp lý 30-220"), None);
         }
     }
@@ -858,20 +868,23 @@ mod tests {
 
     #[test]
     fn e9_pulse_must_be_number_dash_number() {
-        ok("MACH", "60 - 80");
-        fixed("MACH", "60-80", "E9", "60 - 80");
-        fixed("MACH", "60 – 80", "E9", "60 - 80");
-        fixed("MACH", "60 -80", "E9", "60 - 80");
+        ok("MACH", "80");
+        ok("MACH", "100");
+        fixed("MACH", "80.0", "E9", "80");
+        fixed("MACH", "80 l/p", "E9", "80");
+        fixed("MACH", "80 lần/phút", "E9", "80");
         error("MACH", "nhanh", "E9");
+        error("MACH", "80.5", "E9");
+        error("MACH", "1000", "E9");
     }
 
     #[test]
-    fn e9_single_pulse_number_becomes_range_plus_minus_5() {
-        fixed("MACH", "80", "E9", "75 - 85");
-        fixed("MACH", "72", "E9", "67 - 77");
-        fixed("MACH", "100", "E9", "95 - 105");
-        error("MACH", "12", "E9"); // 7-17 không đúng dạng số - số 2-3 chữ số
-        error("MACH", "nhanh", "E9");
+    fn e9_old_pulse_range_becomes_its_middle() {
+        // file do bản 0.2.x ghi "75 - 85" (từ 80 ±5) -> lấy lại 80
+        fixed("MACH", "75 - 85", "E9", "80");
+        fixed("MACH", "60-80", "E9", "70");
+        fixed("MACH", "60 – 81", "E9", "71");
+        error("MACH", "60-", "E9");
     }
 
     #[test]
@@ -1032,6 +1045,6 @@ mod tests {
     fn f9_vital_signs_outside_plausible_range_are_warned() {
         assert_eq!(rule_hits(&with_v(valid_row(), "CHIEU_CAO", "1600"), "F9").len(), 1);
         assert_eq!(rule_hits(&with_v(valid_row(), "HUYET_AP", "300/80"), "F9").len(), 1);
-        assert_eq!(rule_hits(&with_v(valid_row(), "MACH", "10-80"), "F9").len(), 1);
+        assert_eq!(rule_hits(&with_v(valid_row(), "MACH", "10"), "F9").len(), 1);
     }
 }

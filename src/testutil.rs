@@ -110,7 +110,7 @@ pub fn valid_row() -> Vec<String> {
     set("CAN_NANG", "60");
     set("CHI_SO_BMI", "23,44");
     set("HUYET_AP", "120/80");
-    set("MACH", "60 - 80");
+    set("MACH", "80");
     set("DIA_CHI", "SỐ 1 ĐƯỜNG A");
     set("LY_DO_VV", "Khám sức khỏe định kỳ");
     // các trường bắt buộc còn trống: lấy mục đầu của danh mục template

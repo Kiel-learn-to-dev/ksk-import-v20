@@ -23,7 +23,7 @@ Các luật kiểm tra lấy **từ chính template**: dấu `*` ở tiêu đề
 | Tăng số bàn khi ngày đã có giờ | **Dồn lịch lại** |
 | Nguyên tắc chung | **Bắt buộc giống template.** Khác template thì sửa cho giống (sửa tự động nếu chắc chắn); không sửa được thì là Lỗi chặn import. Tool sinh ra để ngăn trạm y tế gom dữ liệu từ nhiều nguồn mà không kiểm tra lại |
 | Dấu thập phân | **Theo đúng từng cột của template**: cột nào hướng dẫn/ví dụ dùng dấu chấm thì dấu chấm, cột nào ví dụ dùng dấu phẩy thì dấu phẩy. Sai dấu → Lỗi, sửa tự động |
-| Mạch | **Bắt buộc dạng `số - số`** (có dấu cách hai bên gạch nối, `60 - 80`) theo yêu cầu người dùng 10/12/2026. Biến thể chuẩn hoá được (`60-80`, `60–80`) → sửa tự động; chỉ một số (`80`) → sửa tự động thành ±5 (`75 - 85`); chữ → Lỗi, trạm phải nhập lại |
+| Mạch | **Một số nguyên** (lần/phút, ví dụ `80`), không phải khoảng — người dùng chốt lại 10/12/2026 (thay các quyết định "số-số" trước đó). `80.0`, `80 l/p`, `80 lần/phút` → sửa tự động thành `80`; khoảng cũ (`75 - 85`, `60-80`, do bản 0.2.x ghi) → sửa tự động thành số giữa; chữ / số lẻ → Lỗi, trạm phải nhập lại |
 
 ## Quyết định thiết kế
 
@@ -73,7 +73,7 @@ Ký hiệu: **L** = Lỗi (chặn import), **CB** = Cảnh báo, **TĐ** = sửa
   - **dấu phẩy** (theo ví dụ của template): `CHI_SO_BMI` (23,43), `NHIET_DO` (36,8), `TAI_*_NOI_THAM` (0,5), `TAI_*_NOI_THUONG` (cùng nhóm thính lực).
 - E7. Cột số có giá trị không phải số (chữ, ký tự lạ) → L.
 - E8. `HUYET_AP` không theo dạng `số/số` (ví dụ `120/80`) → L.
-- E9. `MACH` không theo dạng `số - số` (ví dụ `60 - 80`) → L. Các biến thể `60-80`, `60–80`, `60 — 80` → TĐ về `60 - 80`. Một số → TĐ ±5. Chữ → L, không sửa tự động.
+- E9. `MACH` không phải một số nguyên (ví dụ `80`) → L. `80.0`, `80 l/p` → TĐ `80`; khoảng `75 - 85` → TĐ số giữa. Chữ → L, không sửa tự động.
 - E10. Mã tỉnh không phải 2 số, mã xã không phải 5 số → L.
 - E11. Mã ICD-10 sai dạng: chữ cái + 2 số (+ `.x`), nhiều mã phân cách bằng `;` → L. Mã triệu chứng cũng thuộc ICD-10 (R00–R99), nên dùng chung một mẫu. Phân cách bằng `,` hoặc khoảng trắng, hoặc viết thường → TĐ.
 
