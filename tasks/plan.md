@@ -229,7 +229,7 @@ Hàm luật nhận dữ liệu **theo cột của template**, nên dùng lại �
 
 **Phụ thuộc:** T7 | **File:** `src/fix.rs`, `src/main.rs` | **Cỡ:** M
 
-#### Task 10: Xếp giờ khám (dồn lịch / chỉ lấp)
+#### Task 10: Xếp giờ khám (dồn lịch / chỉ lấp) ✔
 **Mô tả:** thêm `reschedule(entries, opt, mode)` vào `convert.rs`, dùng lại vòng lặp của `schedule`:
 - **Dồn lịch** (mặc định): trong mỗi ngày giữ thứ tự theo giờ cũ, dòng thiếu giờ xếp cuối, gán lại giờ liền nhau từ giờ bắt đầu, theo số bàn và thời lượng ca.
 - **Chỉ lấp:** giữ giờ hợp lệ, dòng thiếu giờ xếp sau ca cuối của bàn rảnh sớm nhất.

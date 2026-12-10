@@ -26,6 +26,7 @@ fn cli(args: &[String]) -> Result<i32, String> {
     let mut src: Option<PathBuf> = None;
     let mut check_only = false;
     let mut fix_mode = false;
+    let mut sched: Option<convert::Mode> = None;
     let mut dir = job::default_template_dir();
     let mut opt = Options {
         start: NaiveTime::from_hms_opt(7, 0, 0).unwrap(),
@@ -41,6 +42,14 @@ fn cli(args: &[String]) -> Result<i32, String> {
             "--cli" => {}
             "--check" => check_only = true,
             "--fix" => fix_mode = true,
+            "--schedule" => {
+                sched = Some(match val()?.as_str() {
+                    "compact" | "don" => convert::Mode::Compact,
+                    "fill" | "lap" => convert::Mode::FillOnly,
+                    v => return Err(format!("--schedule {v}: dùng compact (dồn lịch) hoặc fill (chỉ lấp)")),
+                });
+                fix_mode = true;
+            }
             "--template-dir" => dir = Some(PathBuf::from(val()?)),
             "--start" => opt.start = NaiveTime::parse_from_str(&val()?, "%H:%M").map_err(|e| e.to_string())?,
             "--fixed" => opt.interval = Interval::Fixed(val()?.parse().map_err(|_| "sai --fixed")?),
@@ -65,7 +74,8 @@ fn cli(args: &[String]) -> Result<i32, String> {
     }
     let src_path = src.ok_or("Thiếu file nguồn")?;
     if check_only || fix_mode {
-        return run_check(&src_path, &tpls, opt.lanes, fix_mode);
+        let fo = fix::FixOptions { lanes: opt.lanes, schedule: sched.map(|m| (opt.clone(), m)) };
+        return run_check(&src_path, &tpls, &fo, fix_mode);
     }
     let src = job::load_source(&src_path, &tpls)?;
     println!("Nguồn: sheet {}, {} dòng", src.sheet_name, src.rows.len());
@@ -86,7 +96,8 @@ fn cli(args: &[String]) -> Result<i32, String> {
 
 /// `--check`: kiểm tra file import, in kết luận + tóm tắt, ghi `<tên>_kiemtra.xlsx`.
 /// `--fix`: sửa tự động sang `<tên>_sach.xlsx`, báo lỗi của file đã sửa kèm sheet "Đã sửa".
-fn run_check(path: &std::path::Path, tpls: &[template::Template], lanes: u32, fix_mode: bool) -> Result<i32, String> {
+fn run_check(path: &std::path::Path, tpls: &[template::Template], fo: &fix::FixOptions, fix_mode: bool) -> Result<i32, String> {
+    let lanes = fo.lanes;
     let print = |path: &std::path::Path, f: &import_file::ImportFile, res: &check::CheckResult| {
         let tpl = res.template.map(|i| &tpls[i]);
         println!("Kiểm tra: {} (sheet {})", path.display(), f.sheet_name);
@@ -104,8 +115,11 @@ fn run_check(path: &std::path::Path, tpls: &[template::Template], lanes: u32, fi
     let mut changes = None;
     let mut path = path.to_path_buf();
     if fix_mode {
-        let r = fix::fix(&f, tpls, &res, lanes)?;
+        let r = fix::fix(&f, tpls, &res, fo)?;
         println!("\nĐã sửa {} ô -> {}", r.changes.len(), r.out_file.display());
+        for d in &r.days {
+            println!("  {} : {} hồ sơ, {:?} -> {:?}, dời từ ngày trước {}", d.date, d.count, d.first_start.map(|t| t.time()), d.last_end.map(|t| t.time()), d.moved_in);
+        }
         f = import_file::read(&r.out_file, tpls)?;
         res = r.after;
         path = r.out_file;

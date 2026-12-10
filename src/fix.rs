@@ -3,6 +3,8 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use crate::check::{check, CheckResult};
+use crate::convert::{parse_date, reschedule, DaySummary, Mode, Options, Slot, DT_FMT};
+use chrono::NaiveDateTime;
 use crate::import_file::read;
 use crate::validate;
 use crate::xlsx::col_letter;
@@ -28,6 +30,8 @@ pub struct FixResult {
     pub changes: Vec<Change>,
     /// kết quả kiểm tra lại file đã sửa
     pub after: CheckResult,
+    /// lịch theo ngày sau khi xếp lại giờ (rỗng nếu không xếp)
+    pub days: Vec<DaySummary>,
 }
 
 /// File đã sửa: `<tên>_sach.xlsx` cạnh file import.
@@ -36,9 +40,55 @@ pub fn clean_path(file: &Path) -> PathBuf {
     file.with_file_name(format!("{stem}_sach.xlsx"))
 }
 
+#[derive(Debug, Clone)]
+pub struct FixOptions {
+    /// số bàn khám (để kiểm tra lại số ca trùng giờ)
+    pub lanes: u32,
+    /// xếp lại giờ khám: (giờ bắt đầu, thời lượng ca, số bàn...) và cách xếp; None = giữ giờ
+    pub schedule: Option<(Options, Mode)>,
+}
+
+impl FixOptions {
+    pub fn lanes(lanes: u32) -> Self {
+        FixOptions { lanes, schedule: None }
+    }
+}
+
+/// Nhãn trong nhật ký cho ô được xếp lại giờ
+const SCHED: &str = "Xếp lịch";
+
+/// Xếp lại NGAY_VAO / THOI_GIAN_KET_THUC_KHAM trong `values`.
+/// Trả về các ô đã xếp (dòng, cột, nhãn) và tóm tắt theo ngày. Dòng thiếu / sai ngày giữ nguyên.
+fn reschedule_values(tpl: &Template, values: &mut [Vec<String>], opt: &Options, mode: Mode) -> (Vec<(usize, usize, String)>, Vec<DaySummary>) {
+    let Some(sc) = tpl.col_by_code("NGAY_VAO").map(|c| c.idx) else { return (Vec::new(), Vec::new()) };
+    let ec = tpl.col_by_code("THOI_GIAN_KET_THUC_KHAM").map(|c| c.idx);
+    let dt = |s: &str| NaiveDateTime::parse_from_str(s.trim(), DT_FMT).ok();
+    let slots: Vec<Slot> = values
+        .iter()
+        .map(|r| Slot {
+            date: parse_date(&r[sc]).map(|(d, _)| d),
+            time: dt(&r[sc]).zip(ec.and_then(|ec| dt(&r[ec]))),
+        })
+        .collect();
+    let (times, days) = reschedule(&slots, opt, mode);
+    let mut marks = Vec::new();
+    for (r, t) in times.iter().enumerate() {
+        let Some((s, e)) = t else { continue };
+        let moved = slots[r].date.is_some_and(|d| d < s.date());
+        let label = if moved { format!("{SCHED}, F11") } else { SCHED.to_string() };
+        for (c, v) in [(Some(sc), s), (ec, e)] {
+            if let Some(c) = c {
+                values[r][c] = v.format(DT_FMT).to_string();
+                marks.push((r, c, label.clone()));
+            }
+        }
+    }
+    (marks, days)
+}
+
 /// Sửa file import theo kết quả kiểm tra `res`, ghi `<tên>_sach.xlsx` rồi kiểm tra lại.
 /// Cấu trúc sai (A1/A2) thì không sửa.
-pub fn fix(file: &ImportFile, templates: &[Template], res: &CheckResult, lanes: u32) -> Result<FixResult, String> {
+pub fn fix(file: &ImportFile, templates: &[Template], res: &CheckResult, fo: &FixOptions) -> Result<FixResult, String> {
     let ti = res.template.ok_or("Không nhận ra template của file - không sửa tự động được")?;
     if file.problems.iter().any(|p| matches!(p.rule, "A1" | "A2")) {
         return Err("Cấu trúc file sai (thiếu / thừa / sai thứ tự cột) - phải sửa cấu trúc trước".into());
@@ -55,6 +105,12 @@ pub fn fix(file: &ImportFile, templates: &[Template], res: &CheckResult, lanes: 
         }
     }
 
+    let (marks, days) = match &fo.schedule {
+        Some((opt, mode)) => reschedule_values(tpl, &mut values, opt, *mode),
+        None => (Vec::new(), Vec::new()),
+    };
+    let lanes = fo.schedule.as_ref().map_or(fo.lanes, |(o, _)| o.lanes);
+
     let mut changes = Vec::new();
     for (r, row) in file.rows.iter().enumerate() {
         let cells = file.in_template_order(row);
@@ -65,6 +121,11 @@ pub fn fix(file: &ImportFile, templates: &[Template], res: &CheckResult, lanes: 
             for i in res.issues.iter().filter(|i| i.at == Some((r, c)) && i.fix.is_some()) {
                 if validate::rule(i.rule).fixable && !rules.contains(&i.rule) {
                     rules.push(i.rule);
+                }
+            }
+            if let Some((_, _, label)) = marks.iter().find(|m| m.0 == r && m.1 == c) {
+                if old != values[r][c] {
+                    rules.push(label.as_str());
                 }
             }
             if old != values[r][c] || !rules.is_empty() {
@@ -85,7 +146,7 @@ pub fn fix(file: &ImportFile, templates: &[Template], res: &CheckResult, lanes: 
     }
     writer::write(tpl, &values, &out_file)?;
     let after = check(&read(&out_file, templates)?, templates, lanes);
-    Ok(FixResult { out_file, changes, after })
+    Ok(FixResult { out_file, changes, after, days })
 }
 
 #[cfg(test)]
@@ -133,7 +194,7 @@ mod tests {
     fn run(tmp: &Tmp) -> (CheckResult, FixResult, Tmp) {
         let f = read(&tmp.0, templates()).unwrap();
         let before = check(&f, templates(), 1);
-        let r = fix(&f, templates(), &before, 1).unwrap();
+        let r = fix(&f, templates(), &before, &FixOptions::lanes(1)).unwrap();
         let out = Tmp(r.out_file.clone());
         (before, r, out)
     }
@@ -188,6 +249,61 @@ mod tests {
         assert_eq!(std::fs::read(&tmp.0).unwrap(), before);
     }
 
+    // ---- Xếp lại giờ khám (T10) ----
+
+    fn time_rows() -> Vec<Vec<String>> {
+        let set = |code: &str, v: &str| {
+            let mut r = valid_row();
+            r[idx(code)] = v.to_string();
+            r
+        };
+        vec![
+            valid_row(),                                           // 07:00-07:05
+            valid_row(),                                           // trùng giờ -> F5 (1 bàn)
+            set("THOI_GIAN_KET_THUC_KHAM", "06:00 20/11/2026"),    // kết thúc trước bắt đầu -> F4
+            set("NGAY_VAO", "20/11/2026"),                         // có ngày, thiếu giờ
+            set("NGAY_VAO", ""),                                   // thiếu ngày -> không đoán
+        ]
+    }
+
+    fn fix_times(name: &str, mode: Mode) -> (CheckResult, FixResult, Tmp, Tmp) {
+        let tmp = Tmp::new(name);
+        crate::writer::write(t(), &time_rows(), &tmp.0).unwrap();
+        let f = read(&tmp.0, templates()).unwrap();
+        let before = check(&f, templates(), 1);
+        let sched = Options { lanes: 1, ..crate::testutil::options() };
+        let r = fix(&f, templates(), &before, &FixOptions { lanes: 1, schedule: Some((sched, mode)) }).unwrap();
+        let out = Tmp(r.out_file.clone());
+        (before, r, tmp, out)
+    }
+
+    fn rules_at(r: &CheckResult, code: &str) -> Vec<(&'static str, usize)> {
+        r.issues.iter().filter(|i| i.field == code).map(|i| (i.rule, i.excel_row)).collect()
+    }
+
+    #[test]
+    fn compact_reschedule_clears_f4_f5_and_keeps_missing_date_as_error() {
+        let (before, r, _a, _b) = fix_times("fix_compact", Mode::Compact);
+        assert!(before.issues.iter().any(|i| i.rule == "F4") && before.issues.iter().any(|i| i.rule == "F5"));
+        let bad: Vec<_> = r.after.issues.iter().filter(|i| matches!(i.rule, "F4" | "F5" | "E1")).collect();
+        assert!(bad.is_empty(), "{bad:?}");
+        // dòng thiếu ngày (dòng Excel 8) vẫn báo lỗi, không bị đoán ngày
+        assert_eq!(rules_at(&r.after, "NGAY_VAO"), vec![("C1", 8)]);
+        assert!(r.changes.iter().any(|c| c.cell == at("NGAY_VAO", 5) && c.rules.contains("Xếp lịch")));
+    }
+
+    #[test]
+    fn fill_only_reschedule_keeps_valid_times() {
+        let (_, r, _a, out) = fix_times("fix_fill", Mode::FillOnly);
+        let f = read(&out.0, templates()).unwrap();
+        let v = |row: usize, code: &str| f.in_template_order(&f.rows[row])[idx(code)].map(|c| c.text.clone()).unwrap_or_default();
+        assert_eq!(v(0, "NGAY_VAO"), "07:00 20/11/2026");
+        assert_eq!(v(0, "THOI_GIAN_KET_THUC_KHAM"), "07:05 20/11/2026");
+        let bad: Vec<_> = r.after.issues.iter().filter(|i| matches!(i.rule, "F4" | "E1")).collect();
+        assert!(bad.is_empty(), "{bad:?}");
+        assert_eq!(rules_at(&r.after, "NGAY_VAO").iter().filter(|x| x.0 == "C1").count(), 1);
+    }
+
     #[test]
     fn broken_structure_is_not_fixed() {
         let mut order: Vec<usize> = (0..t().columns.len()).collect();
@@ -197,7 +313,7 @@ mod tests {
         });
         let f = read(&tmp.0, templates()).unwrap();
         let res = check(&f, templates(), 1);
-        assert!(fix(&f, templates(), &res, 1).is_err());
+        assert!(fix(&f, templates(), &res, &FixOptions::lanes(1)).is_err());
         assert!(!clean_path(&tmp.0).exists());
     }
 }

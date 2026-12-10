@@ -6,7 +6,7 @@ use crate::template::{Group, Template};
 use crate::validate::{self, D_FMT};
 use crate::xlsx::col_letter;
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Interval {
@@ -117,30 +117,39 @@ pub fn age_at(birth: NaiveDate, at: NaiveDate) -> i32 {
 /// Ca nào kết thúc sau 23:59 thì dời sang ngày hôm sau (bắt đầu lại từ `start`),
 /// xếp trước các hồ sơ vốn của ngày đó.
 pub fn schedule(dates: &[Option<NaiveDate>], opt: &Options) -> (Vec<Option<(NaiveDateTime, NaiveDateTime)>>, Vec<DaySummary>) {
-    let mut rng = fastrand::Rng::with_seed(opt.seed);
-    let lanes = opt.lanes.max(1) as usize;
-    let mut out = vec![None; dates.len()];
     // giữ thứ tự dòng trong cùng một ngày, các ngày theo thứ tự thời gian
     let mut idxs: Vec<usize> = (0..dates.len()).filter(|&i| dates[i].is_some()).collect();
     idxs.sort_by_key(|&i| (dates[i].unwrap(), i));
+    schedule_in_order(dates, &idxs, opt)
+}
 
+/// Thời lượng một ca theo `interval`.
+fn next_duration(opt: &Options, rng: &mut fastrand::Rng) -> chrono::Duration {
+    let mins = match opt.interval {
+        Interval::Fixed(n) => n.max(1),
+        Interval::Random(a, b) => {
+            let (a, b) = (a.min(b).max(1), a.max(b).max(1));
+            rng.u32(a..=b)
+        }
+    };
+    chrono::Duration::minutes(mins as i64)
+}
+
+/// Vòng xếp lịch liền nhau theo thứ tự `idxs` (đã sắp theo ngày).
+fn schedule_in_order(dates: &[Option<NaiveDate>], idxs: &[usize], opt: &Options) -> (Vec<Option<(NaiveDateTime, NaiveDateTime)>>, Vec<DaySummary>) {
+    let mut rng = fastrand::Rng::with_seed(opt.seed);
+    let lanes = opt.lanes.max(1) as usize;
+    let mut out = vec![None; dates.len()];
     let mut days: Vec<DaySummary> = Vec::new();
     let mut cur: Option<NaiveDate> = None;
     let mut clocks: Vec<NaiveDateTime> = Vec::new();
-    for i in idxs {
+    for &i in idxs {
         let d = dates[i].unwrap();
         if cur.is_none_or(|c| d > c) {
             cur = Some(d);
             clocks = vec![d.and_time(opt.start); lanes];
         }
-        let mins = match opt.interval {
-            Interval::Fixed(n) => n.max(1),
-            Interval::Random(a, b) => {
-                let (a, b) = (a.min(b).max(1), a.max(b).max(1));
-                rng.u32(a..=b)
-            }
-        };
-        let dur = chrono::Duration::minutes(mins as i64);
+        let dur = next_duration(opt, &mut rng);
         let mut lane = (0..lanes).min_by_key(|&l| clocks[l]).unwrap();
         let day = cur.unwrap();
         if clocks[lane] + dur > day.and_hms_opt(23, 59, 0).unwrap() && clocks[lane] > day.and_time(opt.start)
@@ -168,6 +177,88 @@ pub fn schedule(dates: &[Option<NaiveDate>], opt: &Options) -> (Vec<Option<(Naiv
         sum.last_end = Some(sum.last_end.map_or(e, |x| x.max(e)));
     }
     (out, days)
+}
+
+/// Cách xếp lại giờ khám cho file import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Dồn lịch: trong mỗi ngày giữ thứ tự theo giờ cũ (dòng thiếu giờ xếp cuối), gán lại giờ liền nhau
+    Compact,
+    /// Chỉ lấp: giữ giờ hợp lệ, dòng thiếu giờ xếp sau ca cuối của bàn rảnh sớm nhất
+    FillOnly,
+}
+
+/// Ngày khám và ca hiện có (nếu đọc được) của một dòng.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Slot {
+    pub date: Option<NaiveDate>,
+    pub time: Option<(NaiveDateTime, NaiveDateTime)>,
+}
+
+impl Slot {
+    /// Ca hợp lệ: kết thúc sau bắt đầu, cùng ngày khám
+    fn valid(&self) -> Option<(NaiveDateTime, NaiveDateTime)> {
+        self.time.filter(|(s, e)| e > s && Some(s.date()) == self.date)
+    }
+}
+
+/// Xếp lại giờ khám. Dòng thiếu / sai ngày không được đoán: trả về None.
+/// Ca vượt 23:59 dời sang ngày sau (đếm trong `moved_in`).
+pub fn reschedule(slots: &[Slot], opt: &Options, mode: Mode) -> (Vec<Option<(NaiveDateTime, NaiveDateTime)>>, Vec<DaySummary>) {
+    let dates: Vec<Option<NaiveDate>> = slots.iter().map(|s| s.date).collect();
+    match mode {
+        Mode::Compact => {
+            let mut idxs: Vec<usize> = (0..slots.len()).filter(|&i| dates[i].is_some()).collect();
+            // trong ngày: theo giờ cũ, dòng thiếu giờ xuống cuối
+            idxs.sort_by_key(|&i| (dates[i].unwrap(), slots[i].valid().is_none(), slots[i].valid().map(|t| t.0), i));
+            schedule_in_order(&dates, &idxs, opt)
+        }
+        Mode::FillOnly => fill_only(slots, opt),
+    }
+}
+
+fn fill_only(slots: &[Slot], opt: &Options) -> (Vec<Option<(NaiveDateTime, NaiveDateTime)>>, Vec<DaySummary>) {
+    let lanes = opt.lanes.max(1) as usize;
+    let mut out: Vec<Option<(NaiveDateTime, NaiveDateTime)>> = slots.iter().map(|s| s.valid()).collect();
+    // giờ rảnh của từng bàn theo ngày, dựng từ các ca giữ lại
+    let mut ends: BTreeMap<NaiveDate, Vec<NaiveDateTime>> = BTreeMap::new();
+    let mut kept: Vec<(NaiveDateTime, NaiveDateTime)> = out.iter().flatten().copied().collect();
+    kept.sort();
+    for (s, e) in kept {
+        let v = ends.entry(s.date()).or_insert_with(|| vec![s.date().and_time(opt.start); lanes]);
+        let l = (0..lanes).filter(|&l| v[l] <= s).min_by_key(|&l| v[l]).unwrap_or_else(|| (0..lanes).min_by_key(|&l| v[l]).unwrap());
+        v[l] = v[l].max(e);
+    }
+    let mut rng = fastrand::Rng::with_seed(opt.seed);
+    let mut missing: Vec<usize> = (0..slots.len()).filter(|&i| out[i].is_none() && slots[i].date.is_some()).collect();
+    missing.sort_by_key(|&i| (slots[i].date, i));
+    for i in missing {
+        let dur = next_duration(opt, &mut rng);
+        let mut day = slots[i].date.unwrap();
+        loop {
+            let v = ends.entry(day).or_insert_with(|| vec![day.and_time(opt.start); lanes]);
+            let l = (0..lanes).min_by_key(|&l| v[l]).unwrap();
+            let s = v[l];
+            if s + dur > day.and_hms_opt(23, 59, 0).unwrap() && s > day.and_time(opt.start) {
+                day = day.succ_opt().unwrap();
+                continue;
+            }
+            v[l] = s + dur;
+            out[i] = Some((s, s + dur));
+            break;
+        }
+    }
+    // tóm tắt theo ngày
+    let mut days: BTreeMap<NaiveDate, DaySummary> = BTreeMap::new();
+    for (i, t) in out.iter().enumerate() {
+        let Some((s, e)) = *t else { continue };
+        let d = days.entry(s.date()).or_insert(DaySummary { date: s.date(), count: 0, first_start: None, last_end: None, moved_in: 0 });
+        d.count += 1;
+        d.moved_in += slots[i].date.is_some_and(|x| x < s.date()) as usize;
+        d.first_start = Some(d.first_start.map_or(s, |x| x.min(s)));
+        d.last_end = Some(d.last_end.map_or(e, |x| x.max(e)));
+    }
+    (out, days.into_values().collect())
 }
 
 fn aliases(code: &str, nth: usize) -> Vec<String> {
@@ -592,6 +683,90 @@ mod tests {
     fn run(rows: &[Vec<&'static str>]) -> Output {
         let refs: Vec<&[&str]> = rows.iter().map(|r| r.as_slice()).collect();
         convert(&source(CODES, &refs), tpl(Group::Tu6Den18), &options())
+    }
+
+    // ---- Xếp lại giờ khám (T10) ----
+
+    fn dt(s: &str) -> NaiveDateTime {
+        NaiveDateTime::parse_from_str(s, DT_FMT).unwrap()
+    }
+    fn day() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 11, 20).unwrap()
+    }
+    /// Ca cũ của một ngày: bắt đầu `h:m`, dài 5 phút
+    fn slot_at(hm: &str) -> Slot {
+        let s = dt(&format!("{hm} 20/11/2026"));
+        Slot { date: Some(day()), time: Some((s, s + chrono::Duration::minutes(5))) }
+    }
+    fn no_time() -> Slot {
+        Slot { date: Some(day()), time: None }
+    }
+    fn opts(lanes: u32) -> Options {
+        Options { lanes, ..options() }
+    }
+    /// Số ca chạy cùng lúc lớn nhất
+    fn max_parallel(t: &[Option<(NaiveDateTime, NaiveDateTime)>]) -> usize {
+        let iv: Vec<_> = t.iter().flatten().collect();
+        iv.iter().map(|(s, _)| iv.iter().filter(|(a, b)| a <= s && s < b).count()).max().unwrap_or(0)
+    }
+
+    #[test]
+    fn compact_keeps_order_by_old_time_and_two_lanes_halve_the_day() {
+        // giờ cũ lộn xộn, có trùng giờ, một dòng thiếu giờ
+        let slots = vec![slot_at("09:00"), slot_at("07:10"), no_time(), slot_at("08:00"), slot_at("07:10"), slot_at("10:30"), slot_at("07:40"), slot_at("08:20")];
+        let (one, _) = reschedule(&slots, &opts(1), Mode::Compact);
+        let (two, _) = reschedule(&slots, &opts(2), Mode::Compact);
+        let end = |t: &[Option<(NaiveDateTime, NaiveDateTime)>]| t.iter().flatten().map(|x| x.1).max().unwrap();
+        assert_eq!(end(&one), dt("07:40 20/11/2026")); // 8 ca x 5 phút liền nhau
+        assert_eq!(end(&two), dt("07:20 20/11/2026"));
+        // thứ tự giữ theo giờ cũ, dòng thiếu giờ xếp cuối
+        let order = |t: &[Option<(NaiveDateTime, NaiveDateTime)>]| {
+            let mut v: Vec<usize> = (0..t.len()).collect();
+            v.sort_by_key(|&i| (t[i].unwrap().0, i));
+            v
+        };
+        assert_eq!(order(&one), vec![1, 4, 6, 3, 7, 0, 5, 2]);
+        assert_eq!(max_parallel(&one), 1);
+        assert_eq!(max_parallel(&two), 2);
+    }
+
+    #[test]
+    fn fill_only_keeps_valid_times_and_places_missing_without_overlap() {
+        let slots = vec![slot_at("07:00"), no_time(), slot_at("07:05"), no_time(), slot_at("08:00")];
+        let (t, _) = reschedule(&slots, &opts(1), Mode::FillOnly);
+        for i in [0, 2, 4] {
+            assert_eq!(t[i], slots[i].time, "dòng {i} phải giữ giờ");
+        }
+        assert!(t[1].is_some() && t[3].is_some());
+        assert_eq!(max_parallel(&t), 1);
+        assert_eq!(t[1].unwrap().0, dt("08:05 20/11/2026"));
+    }
+
+    #[test]
+    fn fill_only_treats_end_not_after_start_as_missing() {
+        let s = dt("07:00 20/11/2026");
+        let bad = Slot { date: Some(day()), time: Some((s, s)) };
+        let (t, _) = reschedule(&[slot_at("07:00"), bad], &opts(1), Mode::FillOnly);
+        assert_eq!(t[1].unwrap().0, dt("07:05 20/11/2026"));
+    }
+
+    #[test]
+    fn missing_date_is_not_guessed() {
+        let (t, _) = reschedule(&[slot_at("07:00"), Slot { date: None, time: None }], &opts(1), Mode::Compact);
+        assert!(t[0].is_some());
+        assert_eq!(t[1], None);
+        let (t, _) = reschedule(&[Slot { date: None, time: None }], &opts(1), Mode::FillOnly);
+        assert_eq!(t[0], None);
+    }
+
+    #[test]
+    fn rows_past_midnight_move_to_next_day_in_both_modes() {
+        let o = Options { interval: Interval::Fixed(600), ..opts(1) };
+        for mode in [Mode::Compact, Mode::FillOnly] {
+            let (t, days) = reschedule(&[no_time(), no_time()], &o, mode);
+            assert_eq!(t[1].unwrap().0.date(), day().succ_opt().unwrap(), "{mode:?}");
+            assert_eq!(days.iter().map(|d| d.moved_in).sum::<usize>(), 1, "{mode:?}");
+        }
     }
 
     fn val<'a>(out: &'a Output, row: usize, code: &str) -> &'a str {

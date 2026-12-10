@@ -11,7 +11,7 @@
 - [x] T8 --check CLI + file báo lỗi kiểm tra
 - [ ] Mốc: Kiểm tra file
 - [x] T9 Sửa tự động -> _sach.xlsx
-- [ ] T10 Xếp giờ (dồn lịch / chỉ lấp)
+- [x] T10 Xếp giờ (dồn lịch / chỉ lấp)
 - [ ] T11 Chia lô 500 + --fix CLI
 - [ ] T12 Tự kiểm lại sau chuyển đổi
 - [ ] Mốc: Lõi hoàn chỉnh
