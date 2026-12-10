@@ -38,6 +38,8 @@ pub struct FixResult {
     pub lots: Vec<Lot>,
     /// file `<tên>_loi.xlsx` và số dòng (khi tách dòng lỗi và có dòng lỗi)
     pub error_file: Option<(PathBuf, usize)>,
+    /// file lô / dòng lỗi cũ của lần chạy trước đã xoá
+    pub removed: Vec<PathBuf>,
 }
 
 /// File đã sửa: `<tên>_sach.xlsx` cạnh file import.
@@ -79,6 +81,23 @@ pub struct Lot {
 fn sibling(file: &Path, suffix: &str) -> PathBuf {
     let stem = file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     file.with_file_name(format!("{stem}{suffix}.xlsx"))
+}
+
+/// Xoá file lô / file dòng lỗi của lần chạy trước (`<tên>_loNN.xlsx`, `<tên>_loi.xlsx`)
+/// để không ai import nhầm lô cũ. Chỉ xoá đúng tên tool tạo ra.
+fn remove_stale(file: &Path) -> Result<Vec<PathBuf>, String> {
+    let stem = file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let re = regex::Regex::new(&format!(r"^{}_(lo\d{{2,}}|loi)\.xlsx$", regex::escape(&stem))).unwrap();
+    let dir = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut removed = Vec::new();
+    for e in std::fs::read_dir(dir).map_err(|e| format!("Không đọc được thư mục {}: {e}", dir.display()))?.flatten() {
+        if e.file_type().is_ok_and(|t| t.is_file()) && re.is_match(&e.file_name().to_string_lossy()) {
+            std::fs::remove_file(e.path()).map_err(|er| format!("Không xoá được lô cũ {} (đang mở trong Excel?): {er}", e.path().display()))?;
+            removed.push(e.path());
+        }
+    }
+    removed.sort();
+    Ok(removed)
 }
 
 /// Ghi các dòng (đánh lại STT từ 1) rồi kiểm tra lại.
@@ -195,7 +214,9 @@ pub fn fix(file: &ImportFile, templates: &[Template], res: &CheckResult, fo: &Fi
     // Chia lô
     let mut lots = Vec::new();
     let mut error_file = None;
+    let mut removed = Vec::new();
     if let Some(n) = fo.lot {
+        removed = remove_stale(&file.path)?;
         let bad: std::collections::HashSet<usize> =
             after.issues.iter().filter(|i| i.level == Level::Loi).filter_map(|i| i.at.map(|a| a.0)).collect();
         let (good, err): (Vec<(usize, &Vec<String>)>, Vec<_>) =
@@ -213,7 +234,7 @@ pub fn fix(file: &ImportFile, templates: &[Template], res: &CheckResult, fo: &Fi
             error_file = Some((p, rows.len()));
         }
     }
-    Ok(FixResult { out_file, changes, after, days, lots, error_file })
+    Ok(FixResult { out_file, changes, after, days, lots, error_file, removed })
 }
 
 #[cfg(test)]
@@ -437,6 +458,28 @@ mod tests {
         let (r, _keep) = split_run("lots_keep", &many_rows(&[10]), false);
         assert_eq!(r.lots.iter().map(|l| l.rows).collect::<Vec<_>>(), vec![500, 500, 200]);
         assert!(!r.lots[0].after.ready && r.lots[1].after.ready);
+    }
+
+    #[test]
+    fn stale_lot_and_error_files_from_previous_run_are_removed() {
+        let tmp = Tmp::new("lots_stale");
+        let stale: Vec<Tmp> = ["_lo04", "_lo12", "_loi"].iter().map(|s| Tmp(sibling(&tmp.0, s))).collect();
+        let other = Tmp(sibling(&tmp.0, "_lo04_ghichu")); // không phải file lô của tool -> giữ
+        for f in stale.iter().chain([&other]) {
+            std::fs::write(&f.0, b"cu").unwrap();
+        }
+        crate::writer::write(t(), &many_rows(&[]), &tmp.0).unwrap();
+        let f = read(&tmp.0, templates()).unwrap();
+        let res = check(&f, templates(), 99);
+        let fo = FixOptions { lanes: 99, schedule: None, lot: Some(500), split_errors: true };
+        let r = fix(&f, templates(), &res, &fo).unwrap();
+        let _keep: Vec<Tmp> = r.lots.iter().map(|l| Tmp(l.file.clone())).chain([Tmp(r.out_file.clone())]).collect();
+        assert_eq!(r.lots.len(), 3);
+        for s in &stale {
+            assert!(!s.0.exists(), "còn file cũ {}", s.0.display());
+        }
+        assert!(other.0.exists());
+        assert_eq!(r.removed.len(), 3);
     }
 
     #[test]

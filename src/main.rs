@@ -128,6 +128,9 @@ fn run_check(path: &std::path::Path, tpls: &[template::Template], fo: &fix::FixO
     if fix_mode {
         let r = fix::fix(&f, tpls, &res, fo)?;
         println!("\nĐã sửa {} ô -> {}", r.changes.len(), r.out_file.display());
+        for p in &r.removed {
+            println!("  Đã xoá lô cũ: {}", p.display());
+        }
         for l in &r.lots {
             println!("  Lô {} : {} dòng, {}", l.file.display(), l.rows, if l.after.ready { "sẵn sàng import".to_string() } else { format!("còn {} lỗi", l.after.errors) });
         }
