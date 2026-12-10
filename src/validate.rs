@@ -12,9 +12,74 @@ pub const D_FMT: &str = "%d/%m/%Y";
 /// Cột họ tên phải in hoa
 const UPPER_FIELDS: &[&str] = &["HO_TEN", "NGUOI_GIAM_HO", "HO_TEN_NGUOI_DI_CUNG"];
 
+/// Một luật kiểm tra: mã, mức, có sửa tự động được không, mô tả.
+/// Mức của mỗi luật chỉ khai báo ở đây (xem tasks/plan.md, mục "Danh mục luật").
+#[derive(Debug, Clone, Copy)]
+pub struct Rule {
+    pub id: &'static str,
+    pub level: Level,
+    /// dùng khi sửa tự động (T9) và trong file báo lỗi kiểm tra (T8)
+    #[allow(dead_code)]
+    pub fixable: bool,
+    #[allow(dead_code)]
+    pub desc: &'static str,
+}
+
+const fn r(id: &'static str, level: Level, fixable: bool, desc: &'static str) -> Rule {
+    Rule { id, level, fixable, desc }
+}
+
+use Level::{CanhBao as CB, Loi as L, ThongTin as TT};
+
+pub const RULES: &[Rule] = &[
+    r("A1", L, false, "Không nhận ra template của file"),
+    r("A2", L, false, "Thiếu / thừa / sai thứ tự cột so với template"),
+    r("A3", L, false, "Dòng tiêu đề, mã cột hoặc hướng dẫn bị sửa"),
+    r("B1", L, true, "Ô kiểu số làm mất số 0 đầu (CCCD, điện thoại, mã tỉnh/xã)"),
+    r("B2", L, true, "Ô kiểu ngày / số serial thay vì chữ đúng định dạng"),
+    r("B3", L, true, "Ô chứa công thức"),
+    r("B4", L, true, "Ô kiểu số thay vì chữ"),
+    r("C1", L, false, "Thiếu trường bắt buộc"),
+    r("D1", L, false, "Giá trị không có trong danh mục"),
+    r("D2", L, true, "Giá trị danh mục sai chính tả / nhập bằng mã"),
+    r("E1", L, true, "Ngày giờ không theo định dạng HH:mm DD/MM/YYYY"),
+    r("E2", L, true, "Ngày không theo định dạng DD/MM/YYYY"),
+    r("E3", L, true, "Họ tên không in hoa"),
+    r("E4", L, false, "CCCD / mã định danh không đủ 12 số (hoặc 9 số CMND)"),
+    r("E5", L, true, "Số điện thoại không đúng 10 số bắt đầu bằng 0"),
+    r("E6", L, true, "Sai dấu thập phân so với template"),
+    r("E7", L, false, "Cột số có giá trị không phải số"),
+    r("E8", L, false, "Huyết áp không theo dạng số/số"),
+    r("E9", L, false, "Mạch không theo dạng số-số"),
+    r("E10", L, false, "Mã tỉnh không đủ 2 số / mã xã không đủ 5 số"),
+    r("E11", L, true, "Mã ICD-10 sai dạng"),
+    r("F1", L, true, "Tỉnh / xã / mã không khớp danh mục"),
+    r("F2", L, true, "ID bác sĩ không khớp bác sĩ kết luận"),
+    r("F3", L, false, "Ngày sinh / ngày cấp CCCD không hợp lý so với ngày khám"),
+    r("F4", L, true, "Giờ kết thúc khám không sau giờ khám"),
+    r("F5", CB, true, "Số ca trùng giờ vượt số bàn khám"),
+    r("F6", CB, false, "Tuổi tại ngày khám không thuộc nhóm của template"),
+    r("F7", CB, false, "Chọn \"Có\" nhưng bỏ trống trường chi tiết"),
+    r("F8", CB, false, "BMI lệch so với cân nặng / chiều cao"),
+    r("F9", CB, false, "Chỉ số ngoài khoảng hợp lý"),
+    r("F10", CB, false, "Trùng lặp nghi vấn (CCCD trùng, giám hộ trùng người khám, địa chỉ nghi nhập nhầm)"),
+    r("F11", CB, false, "Hồ sơ dời sang ngày sau vì vượt 23:59"),
+    r("G1", L, true, "Khoảng trắng thừa / ký tự ẩn / xuống dòng trong ô"),
+    r("I1", TT, false, "Cột nguồn không có trong template - bỏ qua"),
+];
+
+pub fn rule(id: &str) -> &'static Rule {
+    RULES.iter().find(|r| r.id == id).unwrap_or_else(|| panic!("luật không tồn tại: {id}"))
+}
+
+pub fn level_of(id: &str) -> Level {
+    rule(id).level
+}
+
 /// Một vấn đề tìm thấy, gắn với cột template (chỉ số cột 0-based).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Found {
+    pub rule: &'static str,
     pub level: Level,
     pub col: usize,
     pub field: String,
@@ -27,8 +92,8 @@ pub fn field_name(col: &Column) -> &str {
     if col.code.is_empty() { &col.title } else { &col.code }
 }
 
-fn found(col: &Column, level: Level, value: &str, msg: impl Into<String>) -> Found {
-    Found { level, col: col.idx, field: field_name(col).to_string(), value: value.to_string(), msg: msg.into() }
+fn found(col: &Column, rule: &'static str, value: &str, msg: impl Into<String>) -> Found {
+    Found { rule, level: level_of(rule), col: col.idx, field: field_name(col).to_string(), value: value.to_string(), msg: msg.into() }
 }
 
 /// Chuẩn hoá và kiểm tra giá trị một ô theo cột template: in hoa, CCCD, ngày, danh mục.
@@ -45,7 +110,7 @@ pub fn cell(col: &Column, raw: &str) -> (String, Vec<Found>) {
         let clean = clean.strip_suffix(".0").unwrap_or(&clean).to_string();
         v = if is_digits(&clean) && clean.len() == 11 { format!("0{clean}") } else { clean };
         if !(is_digits(&v) && (v.len() == 12 || v.len() == 9)) {
-            out.push(found(col, Level::CanhBao, raw, "Số CCCD/định danh không đủ 12 số (hoặc 9 số CMND)"));
+            out.push(found(col, "E4", raw, "Số CCCD/định danh không đủ 12 số (hoặc 9 số CMND)"));
         }
     }
     let hint_l = col.hint.to_uppercase();
@@ -53,7 +118,7 @@ pub fn cell(col: &Column, raw: &str) -> (String, Vec<Found>) {
     if is_date {
         match parse_date(&v) {
             Some((d, _)) => v = d.format(D_FMT).to_string(),
-            None => out.push(found(col, Level::CanhBao, raw, "Ngày không đúng định dạng DD/MM/YYYY")),
+            None => out.push(found(col, "E2", raw, "Ngày không đúng định dạng DD/MM/YYYY")),
         }
     }
     if let Some(list) = &col.list {
@@ -64,7 +129,7 @@ pub fn cell(col: &Column, raw: &str) -> (String, Vec<Found>) {
                 if list.items.len() > 6 {
                     sample.push("...");
                 }
-                out.push(found(col, Level::CanhBao, raw, format!("Giá trị không có trong danh mục ({})", sample.join(", "))));
+                out.push(found(col, "D1", raw, format!("Giá trị không có trong danh mục ({})", sample.join(", "))));
             }
         }
     }
@@ -81,7 +146,7 @@ pub fn row(tpl: &Template, out: &[String], exam: Option<NaiveDate>) -> Vec<Found
     // Trường bắt buộc (NGAY_VAO được báo riêng khi xếp lịch)
     for col in &tpl.columns {
         if col.required && col.code != "NGAY_VAO" && out[col.idx].trim().is_empty() {
-            res.push(found(col, Level::CanhBao, "", format!("Thiếu trường bắt buộc: {}", col.title.trim_end_matches('*').trim())));
+            res.push(found(col, "C1", "", format!("Thiếu trường bắt buộc: {}", col.title.trim_end_matches('*').trim())));
         }
     }
 
@@ -92,7 +157,7 @@ pub fn row(tpl: &Template, out: &[String], exam: Option<NaiveDate>) -> Vec<Found
             if !tpl.group.age_ok(age) {
                 res.push(found(
                     c,
-                    Level::CanhBao,
+                    "F6",
                     &out[c.idx],
                     format!(
                         "{age} tuổi tại ngày khám - không thuộc nhóm \"{}\" (đúng nhóm: {})",
@@ -113,7 +178,7 @@ pub fn row(tpl: &Template, out: &[String], exam: Option<NaiveDate>) -> Vec<Found
     ] {
         if let (Some(ca), Some(cb)) = (col_of(a), col_of(b)) {
             if !out[ca.idx].is_empty() && nfc_lower(&out[ca.idx]) == nfc_lower(&out[cb.idx]) {
-                res.push(found(cb, Level::CanhBao, &out[cb.idx], what));
+                res.push(found(cb, "F10", &out[cb.idx], what));
             }
         }
     }
@@ -122,7 +187,7 @@ pub fn row(tpl: &Template, out: &[String], exam: Option<NaiveDate>) -> Vec<Found
     if let Some(c) = col_of("DIA_CHI") {
         let re = regex::Regex::new(r"^\s*\d+\s*-\s*.+;\s*\d+\s*$").unwrap();
         if re.is_match(&out[c.idx]) {
-            res.push(found(c, Level::CanhBao, &out[c.idx], "Địa chỉ có vẻ bị nhập nhầm (giống mã đối tượng)"));
+            res.push(found(c, "F10", &out[c.idx], "Địa chỉ có vẻ bị nhập nhầm (giống mã đối tượng)"));
         }
     }
     res
@@ -201,7 +266,7 @@ mod tests {
     fn cell_reports_cccd_with_wrong_length() {
         let (_, found) = cell(col("SO_CCCD"), "12345");
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].level, Level::CanhBao);
+        assert_eq!((found[0].rule, found[0].level), ("E4", Level::Loi));
         assert_eq!(found[0].msg, "Số CCCD/định danh không đủ 12 số (hoặc 9 số CMND)");
     }
 
@@ -267,5 +332,55 @@ mod tests {
         assert_eq!(d.len(), 2);
         assert_eq!((d[0].row, d[0].others.clone()), (0, vec![1]));
         assert_eq!((d[1].row, d[1].others.clone()), (1, vec![0]));
+    }
+
+    // ---- Bảng luật / mức ----
+
+    #[test]
+    fn rule_table_ids_are_unique() {
+        let mut ids: Vec<&str> = RULES.iter().map(|r| r.id).collect();
+        let n = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), n);
+    }
+
+    #[test]
+    fn rule_levels_follow_the_plan() {
+        for id in ["A1", "B1", "C1", "D1", "E1", "E2", "E4", "G1"] {
+            assert_eq!(level_of(id), Level::Loi, "{id}");
+        }
+        for id in ["F5", "F6", "F10"] {
+            assert_eq!(level_of(id), Level::CanhBao, "{id}");
+        }
+        assert_eq!(level_of("I1"), Level::ThongTin);
+    }
+
+    #[test]
+    fn cell_date_and_catalog_problems_are_blocking_errors() {
+        let (_, f) = cell(col("NGAY_SINH"), "31/02/2015");
+        assert_eq!((f[0].rule, f[0].level), ("E2", Level::Loi));
+        let (_, f) = cell(col("GIOI_TINH"), "xyz");
+        assert_eq!((f[0].rule, f[0].level), ("D1", Level::Loi));
+    }
+
+    #[test]
+    fn missing_required_field_is_blocking_error_c1() {
+        let mut r = full_row();
+        r[col("HO_TEN").idx].clear();
+        let f = row(t(), &r, exam());
+        assert_eq!((f[0].rule, f[0].level), ("C1", Level::Loi));
+    }
+
+    #[test]
+    fn age_group_and_guardian_problems_are_warnings() {
+        let mut r = full_row();
+        r[col("NGAY_SINH").idx] = "01/01/2000".into();
+        r[col("SO_CCCD_NGH").idx] = r[col("SO_CCCD").idx].clone();
+        let f = row(t(), &r, exam());
+        let age = f.iter().find(|x| x.field == "NGAY_SINH").unwrap();
+        assert_eq!((age.rule, age.level), ("F6", Level::CanhBao));
+        let g = f.iter().find(|x| x.field == "SO_CCCD_NGH").unwrap();
+        assert_eq!((g.rule, g.level), ("F10", Level::CanhBao));
     }
 }

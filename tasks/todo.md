@@ -2,7 +2,7 @@
 
 - [x] T1 Khởi tạo git + test chốt hành vi chuyển đổi
 - [x] T2 Tách bộ luật ra validate.rs
-- [ ] T3 Bảng luật + mức Lỗi/Cảnh báo
+- [x] T3 Bảng luật + mức Lỗi/Cảnh báo
 - [ ] T4 Luật định dạng theo template (E)
 - [ ] T5 Luật logic giữa các trường (F)
 - [ ] Mốc: Nền móng (người dùng duyệt luật mới trên file thật)

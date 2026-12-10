@@ -629,11 +629,17 @@ impl State {
                     lv_add(lv, &[name, "✖ Lỗi".into(), String::new(), e.clone(), String::new()], tag(Some(RED), true, Some(i)));
                 }
                 Ok(r) => {
+                    let ne = r.count(Level::Loi);
                     let nw = r.count(Level::CanhBao);
-                    let msg = format!("→ {}   ({} hồ sơ, {} cảnh báo)", file_name(&r.out_file), r.output.rows.len(), nw);
-                    lv_add(lv, &[name, "✔ Xong".into(), String::new(), msg, String::new()], tag(Some(GREEN), true, Some(i)));
+                    let msg = format!("→ {}   ({} hồ sơ, {} lỗi chặn import, {} cảnh báo)", file_name(&r.out_file), r.output.rows.len(), ne, nw);
+                    let (state, c) = if ne > 0 { ("✖ Còn lỗi", RED) } else { ("✔ Xong", GREEN) };
+                    lv_add(lv, &[name, state.into(), String::new(), msg, String::new()], tag(Some(c), true, Some(i)));
                     for (l, fld, m, n) in report::summarize(&r.output.issues) {
-                        let c = matches!(l, Level::CanhBao).then_some(ORANGE);
+                        let c = match l {
+                            Level::Loi => Some(RED),
+                            Level::CanhBao => Some(ORANGE),
+                            Level::ThongTin => None,
+                        };
                         lv_add(lv, &[String::new(), l.label().into(), fld.to_string(), m.to_string(), n.to_string()], tag(c, false, Some(i)));
                     }
                 }

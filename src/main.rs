@@ -61,6 +61,7 @@ fn cli(args: &[String]) -> Result<(), String> {
     println!("Template chọn: {}", tpls[ti].file_name);
     let r = job::run(&src, &tpls[ti], &opt)?;
     println!("Ghi: {}\nBáo lỗi: {}", r.out_file.display(), r.report_file.display());
+    println!("Lỗi (chặn import): {}", r.count(Level::Loi));
     println!("Cảnh báo: {}", r.count(Level::CanhBao));
     for d in &r.output.days {
         println!("  {} : {} hồ sơ, {:?} -> {:?}, dời từ ngày trước {}", d.date, d.count, d.first_start.map(|t| t.time()), d.last_end.map(|t| t.time()), d.moved_in);

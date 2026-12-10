@@ -92,6 +92,10 @@ Ký hiệu: **L** = Lỗi (chặn import), **CB** = Cảnh báo, **TĐ** = sửa
 - F8. BMI lệch quá 0,5 so với cân nặng / (chiều cao tính bằng m)² → CB.
 - F9. Chỉ số ngoài khoảng hợp lý → CB: chiều cao 30–250 cm, cân nặng 1–300 kg, nhiệt độ 34–43 °C, huyết áp tâm thu 50–260 / tâm trương 30–160, mạch 30–220.
 - F10. CCCD trùng trong file; người giám hộ / người đi cùng trùng chính người khám; địa chỉ giống mã đối tượng → CB (luật đã có).
+- F11. Hồ sơ dời sang ngày sau vì vượt 23:59 → CB (luật đã có).
+
+### I. Thông tin
+- I1. Cột nguồn có dữ liệu nhưng template không có cột tương ứng → bỏ qua, chỉ thông báo.
 
 ### G. Vệ sinh dữ liệu
 - G1. Khoảng trắng ở đầu/cuối, khoảng trắng kép, ký tự ẩn (zero-width, NBSP), xuống dòng trong ô → L, TĐ.
@@ -137,15 +141,15 @@ Hàm luật nhận dữ liệu **theo cột của template**, nên dùng lại �
 
 **Phụ thuộc:** T1 | **File:** `src/validate.rs`, `src/convert.rs`, `src/main.rs` | **Cỡ:** M
 
-#### Task 3: Bảng luật + mức Lỗi / Cảnh báo
+#### Task 3: Bảng luật + mức Lỗi / Cảnh báo ✔
 **Mô tả:**
 - Thêm `Level::Loi` và `Issue.rule` (mã luật).
 - Bảng `RULES`: mã → (mức, sửa tự động được, mô tả).
 - File báo lỗi và GUI hiện Lỗi màu đỏ, xếp trước Cảnh báo, đếm riêng hai loại.
 
 **Tiêu chí nghiệm thu:**
-- [ ] Test: C1, D1, E2, E4 ra mức Lỗi; F6, F10 ra mức Cảnh báo
-- [ ] Tổng số Lỗi + Cảnh báo trên file thật vẫn là 8783 (chỉ phân lại mức)
+- [x] Test: C1, D1, E2, E4 ra mức Lỗi; F6, F10 ra mức Cảnh báo
+- [x] Tổng số Lỗi + Cảnh báo trên file thật vẫn là 8783 (5244 Lỗi + 3539 Cảnh báo)
 
 **Phụ thuộc:** T2 | **File:** `src/convert.rs`, `src/validate.rs`, `src/report.rs`, `src/gui.rs` | **Cỡ:** M
 

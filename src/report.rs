@@ -26,10 +26,18 @@ pub fn write(path: &Path, src: &Source, tpl: &Template, out: &Output, out_file: 
     let mut wb = Workbook::new();
     let bold = Format::new().set_bold().set_background_color(Color::RGB(0xD9E1F2)).set_border(FormatBorder::Thin);
     let orange = Format::new().set_font_color(Color::RGB(0xB45F06));
+    let red = Format::new().set_font_color(Color::RGB(0xC00000)).set_bold();
+    let plain = Format::new();
+    let level_fmt = |l: Level| match l {
+        Level::Loi => &red,
+        Level::CanhBao => &orange,
+        Level::ThongTin => &plain,
+    };
 
     // Tóm tắt
     let ws = wb.add_worksheet();
     e(ws.set_name("Tóm tắt"))?;
+    let n_err = out.issues.iter().filter(|i| i.level == Level::Loi).count();
     let n_warn = out.issues.iter().filter(|i| i.level == Level::CanhBao).count();
     let info = [
         ("File nguồn", src.path.display().to_string()),
@@ -38,6 +46,7 @@ pub fn write(path: &Path, src: &Source, tpl: &Template, out: &Output, out_file: 
         ("Nhóm", tpl.group.label().to_string()),
         ("File kết quả", out_file.display().to_string()),
         ("Số hồ sơ", out.rows.len().to_string()),
+        ("Số lỗi (chặn import)", n_err.to_string()),
         ("Số cảnh báo", n_warn.to_string()),
     ];
     for (r, (k, v)) in info.iter().enumerate() {
@@ -59,15 +68,14 @@ pub fn write(path: &Path, src: &Source, tpl: &Template, out: &Output, out_file: 
         e(ws.write_number(r, 4, d.moved_in as f64))?;
     }
     r += 2;
-    e(ws.write_string_with_format(r, 0, "Tổng hợp cảnh báo", &bold))?;
+    e(ws.write_string_with_format(r, 0, "Tổng hợp lỗi và cảnh báo", &bold))?;
     r += 1;
     for (c, h) in ["Mức", "Trường", "Nội dung", "Số dòng"].iter().enumerate() {
         e(ws.write_string_with_format(r, c as u16, *h, &bold))?;
     }
     for (l, f, m, n) in summarize(&out.issues) {
         r += 1;
-        let fmt = if l == Level::CanhBao { &orange } else { &Format::new() };
-        e(ws.write_string_with_format(r, 0, l.label(), fmt))?;
+        e(ws.write_string_with_format(r, 0, l.label(), level_fmt(l)))?;
         e(ws.write_string(r, 1, &f))?;
         e(ws.write_string(r, 2, &m))?;
         e(ws.write_number(r, 3, n as f64))?;
@@ -79,31 +87,31 @@ pub fn write(path: &Path, src: &Source, tpl: &Template, out: &Output, out_file: 
     // Chi tiết
     let ws = wb.add_worksheet();
     e(ws.set_name("Chi tiết"))?;
-    let heads = ["Mức", "Dòng nguồn", "TT (file import)", "Họ tên", "Cột (file import)", "Trường", "Giá trị gốc", "Nội dung"];
+    let heads = ["Mức", "Luật", "Dòng nguồn", "TT (file import)", "Họ tên", "Cột (file import)", "Trường", "Giá trị gốc", "Nội dung"];
     for (c, h) in heads.iter().enumerate() {
         e(ws.write_string_with_format(0, c as u16, *h, &bold))?;
     }
     for (i, is) in out.issues.iter().enumerate() {
         let r = i as u32 + 1;
-        let fmt = if is.level == Level::CanhBao { &orange } else { &Format::new() };
-        e(ws.write_string_with_format(r, 0, is.level.label(), fmt))?;
+        e(ws.write_string_with_format(r, 0, is.level.label(), level_fmt(is.level)))?;
+        e(ws.write_string(r, 1, is.rule))?;
         if let Some(x) = is.src_row {
-            e(ws.write_number(r, 1, x as f64))?;
-        }
-        if let Some(x) = is.tt {
             e(ws.write_number(r, 2, x as f64))?;
         }
-        e(ws.write_string(r, 3, &is.ho_ten))?;
-        e(ws.write_string(r, 4, &is.column))?;
-        e(ws.write_string(r, 5, &is.field))?;
-        e(ws.write_string(r, 6, &is.value))?;
-        e(ws.write_string(r, 7, &is.msg))?;
+        if let Some(x) = is.tt {
+            e(ws.write_number(r, 3, x as f64))?;
+        }
+        e(ws.write_string(r, 4, &is.ho_ten))?;
+        e(ws.write_string(r, 5, &is.column))?;
+        e(ws.write_string(r, 6, &is.field))?;
+        e(ws.write_string(r, 7, &is.value))?;
+        e(ws.write_string(r, 8, &is.msg))?;
     }
-    for (c, w) in [10, 11, 14, 28, 14, 26, 30, 90].iter().enumerate() {
+    for (c, w) in [10, 7, 11, 14, 28, 14, 26, 30, 90].iter().enumerate() {
         e(ws.set_column_width(c as u16, *w))?;
     }
     if !out.issues.is_empty() {
-        e(ws.autofilter(0, 0, out.issues.len() as u32, 7))?;
+        e(ws.autofilter(0, 0, out.issues.len() as u32, 8))?;
     }
     e(ws.set_freeze_panes(1, 0))?;
 
@@ -124,4 +132,25 @@ pub fn write(path: &Path, src: &Source, tpl: &Template, out: &Output, out_file: 
     e(ws.set_column_width(3, 30))?;
 
     wb.save(path).map_err(|e| format!("Không ghi được file báo lỗi {} (đang mở trong Excel?): {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn issue(rule: &'static str, level: Level, field: &str) -> Issue {
+        Issue { level, rule, src_row: Some(5), tt: Some(1), ho_ten: String::new(), column: "A".into(), field: field.into(), value: String::new(), msg: "m".into() }
+    }
+
+    #[test]
+    fn summary_lists_errors_before_warnings() {
+        let issues = vec![
+            issue("F6", Level::CanhBao, "NGAY_SINH"),
+            issue("F6", Level::CanhBao, "NGAY_SINH"),
+            issue("C1", Level::Loi, "HO_TEN"),
+        ];
+        let s = summarize(&issues);
+        assert_eq!(s[0].0, Level::Loi);
+        assert_eq!(s[1].0, Level::CanhBao);
+    }
 }

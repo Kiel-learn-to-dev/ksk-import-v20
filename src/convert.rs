@@ -27,6 +27,8 @@ pub struct Options {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Level {
+    /// Chặn import: phải sửa trước khi đưa lên hệ thống
+    Loi,
     CanhBao,
     ThongTin,
 }
@@ -34,6 +36,7 @@ pub enum Level {
 impl Level {
     pub fn label(&self) -> &'static str {
         match self {
+            Level::Loi => "Lỗi",
             Level::CanhBao => "Cảnh báo",
             Level::ThongTin => "Thông tin",
         }
@@ -43,6 +46,8 @@ impl Level {
 #[derive(Debug, Clone)]
 pub struct Issue {
     pub level: Level,
+    /// Mã luật (validate::RULES)
+    pub rule: &'static str,
     pub src_row: Option<usize>,
     pub tt: Option<usize>,
     pub ho_ten: String,
@@ -355,7 +360,8 @@ pub fn convert(src: &Source, tpl: &Template, opt: &Options) -> Output {
         if src.rows.iter().any(|r| !r.get(s).trim().is_empty()) {
             let f = if src.codes[s].is_empty() { src.titles[s].clone() } else { src.codes[s].clone() };
             issues.push(Issue {
-                level: Level::ThongTin,
+                level: validate::level_of("I1"),
+                rule: "I1",
                 src_row: None,
                 tt: None,
                 ho_ten: String::new(),
@@ -380,7 +386,8 @@ pub fn convert(src: &Source, tpl: &Template, opt: &Options) -> Output {
     if let Some(n) = &opt.doctor {
         if doctor_sel.is_none() && col_of("BAC_SI_KET_LUAN").is_some() {
             issues.push(Issue {
-                level: Level::CanhBao,
+                level: validate::level_of("D1"),
+                rule: "D1",
                 src_row: None,
                 tt: None,
                 ho_ten: String::new(),
@@ -397,9 +404,10 @@ pub fn convert(src: &Source, tpl: &Template, opt: &Options) -> Output {
         let mut out = vec![String::new(); ncol];
         let tt = ri + 1;
         let ho_ten = nfc_lower(&src_val(row, "HO_TEN")).to_uppercase();
-        let push = |issues: &mut Vec<Issue>, level: Level, col: Option<usize>, field: &str, value: &str, msg: String| {
+        let push = |issues: &mut Vec<Issue>, rule: &'static str, col: Option<usize>, field: &str, value: &str, msg: String| {
             issues.push(Issue {
-                level,
+                level: validate::level_of(rule),
+                rule,
                 src_row: Some(row.excel_row),
                 tt: Some(tt),
                 ho_ten: ho_ten.clone(),
@@ -421,7 +429,7 @@ pub fn convert(src: &Source, tpl: &Template, opt: &Options) -> Output {
             }
             let (v, found) = validate::cell(col, raw);
             for f in found {
-                push(&mut issues, f.level, Some(f.col), &f.field, &f.value, f.msg);
+                push(&mut issues, f.rule, Some(f.col), &f.field, &f.value, f.msg);
             }
             out[t] = v;
         }
@@ -437,13 +445,13 @@ pub fn convert(src: &Source, tpl: &Template, opt: &Options) -> Output {
                 (Some(d), Some((s, _))) => {
                     out[c] = s.format(DT_FMT).to_string();
                     if s.date() != d {
-                        push(&mut issues, Level::CanhBao, Some(c), "NGAY_VAO", &ngay_vao_raw,
+                        push(&mut issues, "F11", Some(c), "NGAY_VAO", &ngay_vao_raw,
                             format!("Ngày {} quá nhiều hồ sơ, vượt 23:59 nên dời sang ngày sau", d.format(D_FMT)));
                     }
                 }
                 _ => {
                     out[c] = ngay_vao_raw.clone();
-                    push(&mut issues, Level::CanhBao, Some(c), "NGAY_VAO", &ngay_vao_raw, "Thiếu hoặc sai ngày khám".into());
+                    push(&mut issues, "E1", Some(c), "NGAY_VAO", &ngay_vao_raw, "Thiếu hoặc sai ngày khám".into());
                 }
             }
         }
@@ -454,7 +462,7 @@ pub fn convert(src: &Source, tpl: &Template, opt: &Options) -> Output {
                     Some((d, Some(t))) => out[c] = d.and_time(t).format(DT_FMT).to_string(),
                     _ => {
                         out[c] = raw.clone();
-                        push(&mut issues, Level::CanhBao, Some(c), "THOI_GIAN_KET_THUC_KHAM", &raw, "Sai định dạng HH:mm DD/MM/YYYY".into());
+                        push(&mut issues, "E1", Some(c), "THOI_GIAN_KET_THUC_KHAM", &raw, "Sai định dạng HH:mm DD/MM/YYYY".into());
                     }
                 }
             } else if let Some((_, e)) = times[ri] {
@@ -483,7 +491,7 @@ pub fn convert(src: &Source, tpl: &Template, opt: &Options) -> Output {
                 Err(e) => {
                     if let Some(c) = col_of("TINH_CU_TRU") { out[c] = tinh_raw.clone(); }
                     if let Some(c) = col_of("XA_CU_TRU") { out[c] = xa_raw.clone(); }
-                    push(&mut issues, Level::CanhBao, col_of("TINH_CU_TRU"), "TINH_CU_TRU/XA_CU_TRU", &format!("{tinh_raw} / {xa_raw}"), e);
+                    push(&mut issues, "D1", col_of("TINH_CU_TRU"), "TINH_CU_TRU/XA_CU_TRU", &format!("{tinh_raw} / {xa_raw}"), e);
                 }
             }
         }
@@ -500,7 +508,7 @@ pub fn convert(src: &Source, tpl: &Template, opt: &Options) -> Output {
                         let f = tpl.doctors.iter().find(|(_, n)| n == &raw || tone_key(n) == tone_key(&raw) || tone_key(n).ends_with(&tone_key(&raw))).cloned();
                         if f.is_none() {
                             out[bc] = raw.clone();
-                            push(&mut issues, Level::CanhBao, Some(bc), "BAC_SI_KET_LUAN", &raw, "Bác sĩ không có trong danh mục".into());
+                            push(&mut issues, "D1", Some(bc), "BAC_SI_KET_LUAN", &raw, "Bác sĩ không có trong danh mục".into());
                         }
                         f
                     }
@@ -516,7 +524,7 @@ pub fn convert(src: &Source, tpl: &Template, opt: &Options) -> Output {
 
         let exam = times[ri].map(|t| t.0.date()).or(exam_dates[ri]);
         for f in validate::row(tpl, &out, exam) {
-            push(&mut issues, f.level, Some(f.col), &f.field, &f.value, f.msg);
+            push(&mut issues, f.rule, Some(f.col), &f.field, &f.value, f.msg);
         }
 
         rows_out.push(out);
@@ -527,7 +535,8 @@ pub fn convert(src: &Source, tpl: &Template, opt: &Options) -> Output {
     for d in validate::duplicate_cccd(tpl, &rows_out) {
         let others: Vec<String> = d.others.iter().map(|&j| src.rows[j].excel_row.to_string()).collect();
         issues.push(Issue {
-            level: Level::CanhBao,
+            level: validate::level_of("F10"),
+            rule: "F10",
             src_row: Some(src.rows[d.row].excel_row),
             tt: Some(d.row + 1),
             ho_ten: name_col.map(|n| rows_out[d.row][n].clone()).unwrap_or_default(),
@@ -667,5 +676,19 @@ mod tests {
         assert_eq!(val(&out, 0, "MATINH_CU_TRU"), "01");
         assert_eq!(val(&out, 0, "XA_CU_TRU"), "Phường Ba Đình");
         assert!(msgs(&out, "TINH_CU_TRU/XA_CU_TRU").is_empty());
+    }
+
+    #[test]
+    fn duplicate_cccd_is_warning_f10() {
+        let out = run(&[ok_row(), ok_row()]);
+        let d = out.issues.iter().find(|i| i.msg == "CCCD trùng với hồ sơ khác trong file").unwrap();
+        assert_eq!((d.rule, d.level), ("F10", Level::CanhBao));
+    }
+
+    #[test]
+    fn missing_exam_date_is_blocking_error_e1() {
+        let out = run(&[with(ok_row(), "NGAY_VAO", "")]);
+        let d = out.issues.iter().find(|i| i.field == "NGAY_VAO").unwrap();
+        assert_eq!((d.rule, d.level), ("E1", Level::Loi));
     }
 }
