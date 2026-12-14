@@ -9,6 +9,7 @@ use crate::report;
 use crate::source::Source;
 use crate::template::{self, Template};
 use crate::update;
+use crate::validate::{self, PulseFmt};
 use chrono::NaiveTime;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -74,6 +75,8 @@ const ID_CB_LOT: u16 = 626;
 const ID_LOT_N: u16 = 627;
 const ID_CB_SPLIT: u16 = 628;
 const ID_CHK_SAVE: u16 = 629;
+const ID_RB_PULSE_ONE: u16 = 630;
+const ID_RB_PULSE_RANGE: u16 = 631;
 const ID_UPDATE: u16 = 701;
 /// Luồng cập nhật gửi kết quả về cửa sổ chính; lparam = Box<UpdMsg>
 const WM_APP_UPDATE: u32 = WM_APP + 1;
@@ -334,6 +337,10 @@ struct Ui {
     rand_unit: HWND,
     reroll: HWND,
     note: HWND,
+    // định dạng mạch, dùng chung 2 trang
+    lbl_pulse: HWND,
+    rb_pulse_one: HWND,
+    rb_pulse_range: HWND,
     doctor: HWND,
     run: HWND,
     tab: HWND,
@@ -391,6 +398,10 @@ impl Ui {
             self.lbl_start, self.start, self.lbl_lanes, self.lanes, self.ud_lanes, self.rb_fixed, self.fixed, self.ud_fixed, self.fixed_unit,
             self.rb_random, self.rmin, self.ud_rmin, self.lbl_to, self.rmax, self.ud_rmax, self.rand_unit, self.reroll, self.note,
         ]
+    }
+    /// Chọn định dạng mạch, dùng chung cho cả 2 trang
+    fn pulse_controls(&self) -> Vec<HWND> {
+        vec![self.lbl_pulse, self.rb_pulse_one, self.rb_pulse_range]
     }
     /// Control của trang kiểm tra (trừ các bảng trong tab, ẩn hiện theo tab)
     fn check_page(&self) -> Vec<HWND> {
@@ -754,7 +765,7 @@ impl State {
             show(h, self.page == 1);
         }
         self.show_check_tab();
-        for h in u.time_controls() {
+        for h in u.time_controls().into_iter().chain(u.pulse_controls()) {
             show(h, true);
         }
         set_text(u.title, if self.page == 0 { TITLE_CONVERT } else { TITLE_CHECK });
@@ -1012,9 +1023,10 @@ impl State {
 
         // 4. Bác sĩ
         let y4 = y3 + g3h + 8;
-        let g4h = 74;
-        sec(lx, y4, LEFT_W, g4h, "4. Bác sĩ kết luận");
+        let g4h = 106;
+        sec(lx, y4, LEFT_W, g4h, "4. Bác sĩ kết luận & định dạng mạch");
         put(u.doctor, ix, y4 + 36, iw, 300);
+        self.layout_pulse(ix, y4 + 70);
 
         // Nút chạy
         let y5 = y4 + g4h + 10;
@@ -1081,6 +1093,8 @@ impl State {
         let mut y = top + 34;
         put(u.chk_note, ix, y, iw, 40);
         y += 46;
+        self.layout_pulse(ix, y);
+        y += 32;
         put(u.cb_sched, ix, y, 150, 26);
         put(u.rb_compact, ix + 160, y, 110, 26);
         put(u.rb_fill, ix + 280, y, 110, 26);
@@ -1130,6 +1144,15 @@ impl State {
         lv_cols(u.lv_chk_issues, &[0.07, 0.08, 0.05, 0.17, 0.16, 0.33, 0.14], self.dpi);
         lv_cols(u.lv_chk_sched, &[0.18, 0.12, 0.12, 0.12, 0.46], self.dpi);
         lv_cols(u.lv_chk_out, &[0.4, 0.1, 0.1, 0.1, 0.3], self.dpi);
+    }
+
+    /// Hàng chọn định dạng mạch (dùng chung 2 trang) ở `y` (DIP).
+    unsafe fn layout_pulse(&self, ix: i32, y: i32) {
+        let u = &self.ui;
+        let put = |h: HWND, x: i32, ww: i32| MoveWindow(h, self.px(x), self.px(y), self.px(ww), self.px(26), 1);
+        put(u.lbl_pulse, ix, 150);
+        put(u.rb_pulse_range, ix + 150, 150);
+        put(u.rb_pulse_one, ix + 310, 150);
     }
 
     /// Khung giờ khám (dùng chung 2 trang) bắt đầu ở `y` (DIP); trả về y cuối.
@@ -1334,6 +1357,23 @@ unsafe fn on_command(h: HWND, id: u16, code: u32) {
                 st.refresh_schedule();
                 st.refresh_check_schedule();
             });
+        }
+        ID_RB_PULSE_ONE | ID_RB_PULSE_RANGE if code == BN_CLICKED => {
+            let old = SetCursor(LoadCursorW(null_mut(), IDC_WAIT));
+            with_state(|st| {
+                set_check(st.ui.rb_pulse_one, id == ID_RB_PULSE_ONE);
+                set_check(st.ui.rb_pulse_range, id == ID_RB_PULSE_RANGE);
+                validate::set_pulse_fmt(if id == ID_RB_PULSE_ONE { PulseFmt::Single } else { PulseFmt::Range });
+                // kiểm tra lại các file trên trang kiểm tra theo định dạng mới;
+                // trang chuyển đổi áp dụng ở lần bấm "Chuyển đổi" tiếp theo
+                if !st.checks.is_empty() {
+                    let sel = lv_selected(st.ui.lv_chk_files).first().copied();
+                    let paths = st.checks.iter().map(|c| c.path.clone()).collect();
+                    st.add_check_paths(paths);
+                    st.refresh_checks_ui(sel);
+                }
+            });
+            SetCursor(old);
         }
         ID_RB_COMPACT | ID_RB_FILL if code == BN_CLICKED => {
             with_state(|st| {
@@ -1884,6 +1924,12 @@ pub fn run() -> Result<(), String> {
         let note = mk.label("");
         set_check(rb_random, true);
 
+        let lbl_pulse = mk.label("Mạch (lần/phút) ghi:");
+        let rb_pulse_range = mk.ctl("BUTTON", "Số-số  (75-85)", BS_RADIOBUTTON as u32 | WS_TABSTOP, 0, ID_RB_PULSE_RANGE);
+        let rb_pulse_one = mk.ctl("BUTTON", "Một số  (80)", BS_RADIOBUTTON as u32 | WS_TABSTOP, 0, ID_RB_PULSE_ONE);
+        set_check(rb_pulse_range, validate::pulse_fmt() == PulseFmt::Range);
+        set_check(rb_pulse_one, validate::pulse_fmt() == PulseFmt::Single);
+
         let doctor = mk.combo(ID_DOCTOR);
         let run = mk.button("▶   Chuyển đổi", ID_RUN);
 
@@ -2029,6 +2075,9 @@ pub fn run() -> Result<(), String> {
             rand_unit,
             reroll,
             note,
+            lbl_pulse,
+            rb_pulse_one,
+            rb_pulse_range,
             doctor,
             run,
             tab,

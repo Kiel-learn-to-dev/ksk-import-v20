@@ -32,7 +32,7 @@ pub enum Kind {
     Number(Sep),
     /// số/số, ví dụ 120/80
     BloodPressure,
-    /// một số nguyên (lần/phút), ví dụ 80
+    /// mạch (lần/phút): "số-số" (75-85) hoặc một số (80), theo lựa chọn trên giao diện
     Pulse,
     /// Mã ICD-10, nhiều mã phân cách bằng ;
     Icd,

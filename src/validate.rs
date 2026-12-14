@@ -7,10 +7,33 @@ use crate::normalize::{is_digits, nfc_lower, tone_key};
 use crate::template::{Column, Group, Template};
 use chrono::{NaiveDate, NaiveDateTime};
 use regex::Regex;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 pub const D_FMT: &str = "%d/%m/%Y";
+
+/// Định dạng ghi cột mạch (MACH), người dùng chọn trên giao diện, dùng cho cả 3 loại phiếu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PulseFmt {
+    /// một số, ví dụ 80
+    Single,
+    /// "số-số", ví dụ 75-85 (chỉ có một số x thì ghi (x-5)-(x+5)), theo hướng dẫn của template
+    Range,
+}
+
+thread_local! {
+    static PULSE_FMT: Cell<PulseFmt> = const { Cell::new(PulseFmt::Range) };
+}
+
+/// Đổi định dạng mạch cho các lần kiểm tra / chuyển đổi sau (trên luồng hiện tại - luồng giao diện).
+pub fn set_pulse_fmt(f: PulseFmt) {
+    PULSE_FMT.with(|c| c.set(f));
+}
+
+pub fn pulse_fmt() -> PulseFmt {
+    PULSE_FMT.with(|c| c.get())
+}
 
 
 /// Một luật kiểm tra: mã, mức, có sửa tự động được không, mô tả.
@@ -51,7 +74,7 @@ pub const RULES: &[Rule] = &[
     r("E6", L, true, "Sai dấu thập phân so với template"),
     r("E7", L, false, "Cột số có giá trị không phải số"),
     r("E8", L, false, "Huyết áp không theo dạng số/số"),
-    r("E9", L, true, "Mạch không theo dạng số-số (chỉ 1 số thì sửa thành số±5)"),
+    r("E9", L, true, "Mạch không theo định dạng đã chọn: số (80) hoặc số-số (75-85, chỉ 1 số thì sửa thành số±5)"),
     r("E10", L, false, "Mã tỉnh không đủ 2 số / mã xã không đủ 5 số"),
     r("E11", L, true, "Mã ICD-10 sai dạng"),
     r("F1", L, true, "Tỉnh / xã / mã không khớp danh mục"),
@@ -137,16 +160,35 @@ static RE_PULSE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(\d{1,3})(?:[.,]0+)?(?:\s*[-–—−]\s*(\d{1,3})(?:[.,]0+)?)?\s*(?:l/p|l/ph|lần/phút|lần/ph|nhịp/phút|bpm|ck/ph|ck/phút)?\.?$").unwrap()
 });
 
-/// Mạch -> một số nguyên. Đọc được: "80", "80.0", "80 l/p", "80 lần/phút";
-/// khoảng cũ "75-85" / "75 - 85" (dạng app từng ghi) -> trung bình 80. Còn lại None.
-fn pulse(v: &str) -> Option<u32> {
+/// Mạch đọc được: một số ("80", "80.0", "80 l/p", "80 lần/phút") hoặc khoảng ("75-85", "75 - 85", "75–85").
+/// Trả về (số đầu, số sau nếu là khoảng); khoảng ngược thì đảo lại. Còn lại None.
+fn pulse_parts(v: &str) -> Option<(u32, Option<u32>)> {
     let c = RE_PULSE.captures(v.trim())?;
     let a: u32 = c[1].parse().ok()?;
-    let n = match c.get(2) {
-        Some(b) => (a + b.as_str().parse::<u32>().ok()?).div_ceil(2),
-        None => a,
+    let b = match c.get(2) {
+        Some(b) => Some(b.as_str().parse::<u32>().ok()?),
+        None => None,
     };
-    (n > 0).then_some(n)
+    if a == 0 || b == Some(0) {
+        return None;
+    }
+    Some(match b {
+        Some(b) if b < a => (b, Some(a)),
+        _ => (a, b),
+    })
+}
+
+/// Mạch -> giá trị chuẩn theo định dạng `f`:
+/// - Single: một số; khoảng -> số giữa ("75 - 85" -> "80")
+/// - Range: "số-số"; một số x -> "(x-5)-(x+5)" ("80" -> "75-85")
+fn pulse(v: &str, f: PulseFmt) -> Option<String> {
+    let (a, b) = pulse_parts(v)?;
+    Some(match (f, b) {
+        (PulseFmt::Single, None) => a.to_string(),
+        (PulseFmt::Single, Some(b)) => (a + b).div_ceil(2).to_string(),
+        (PulseFmt::Range, None) => format!("{}-{}", a.saturating_sub(5), a + 5),
+        (PulseFmt::Range, Some(b)) => format!("{a}-{b}"),
+    })
 }
 static RE_ICD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z]\d{2}(\.[0-9A-Z]{1,4})?$").unwrap());
 
@@ -253,16 +295,20 @@ pub fn cell(col: &Column, raw: &str) -> (String, Vec<Found>) {
             }
         }
         Kind::Pulse => {
-            // Mạch là MỘT số nguyên (lần/phút), ví dụ 80.
-            match pulse(&v) {
-                Some(n) => {
-                    let c = n.to_string();
+            // Mạch theo định dạng người dùng chọn: một số (80) hoặc "số-số" (75-85).
+            let f = pulse_fmt();
+            let what = match f {
+                PulseFmt::Single => "Mạch phải là một số (lần/phút), ví dụ 80",
+                PulseFmt::Range => "Mạch phải theo dạng số-số (lần/phút), ví dụ 75-85",
+            };
+            match pulse(&v, f) {
+                Some(c) => {
                     if c != v {
-                        out.push(fixed(col, "E9", raw, &c, "Mạch phải là một số (lần/phút)"));
+                        out.push(fixed(col, "E9", raw, &c, what));
                         v = c;
                     }
                 }
-                None => out.push(found(col, "E9", raw, "Mạch phải là một số (lần/phút), ví dụ 80")),
+                None => out.push(found(col, "E9", raw, what)),
             }
         }
         k @ (Kind::ProvinceCode | Kind::WardCode) => {
@@ -504,7 +550,8 @@ fn logic(tpl: &Template, out: &[String], exam: Option<NaiveDate>, res: &mut Vec<
         }
     }
     if let Some((c, v)) = get("MACH") {
-        if num(v).is_some_and(|x| !(30.0..=220.0).contains(&x)) {
+        let bad = |x: u32| !(30..=220).contains(&x);
+        if pulse_parts(v).is_some_and(|(a, b)| bad(a) || b.is_some_and(bad)) {
             fix(c, "F9", v, format!("Mạch {v} ngoài khoảng hợp lý 30-220"), None);
         }
     }
@@ -867,7 +914,8 @@ mod tests {
     }
 
     #[test]
-    fn e9_pulse_must_be_number_dash_number() {
+    fn e9_single_pulse_must_be_one_number() {
+        set_pulse_fmt(PulseFmt::Single);
         ok("MACH", "80");
         ok("MACH", "100");
         fixed("MACH", "80.0", "E9", "80");
@@ -879,12 +927,35 @@ mod tests {
     }
 
     #[test]
-    fn e9_old_pulse_range_becomes_its_middle() {
+    fn e9_single_pulse_range_becomes_its_middle() {
+        set_pulse_fmt(PulseFmt::Single);
         // file do bản 0.2.x ghi "75 - 85" (từ 80 ±5) -> lấy lại 80
         fixed("MACH", "75 - 85", "E9", "80");
         fixed("MACH", "60-80", "E9", "70");
         fixed("MACH", "60 – 81", "E9", "71");
         error("MACH", "60-", "E9");
+    }
+
+    #[test]
+    fn e9_range_pulse_is_number_dash_number() {
+        set_pulse_fmt(PulseFmt::Range);
+        ok("MACH", "75-85");
+        ok("MACH", "60-80");
+        fixed("MACH", "80", "E9", "75-85");
+        fixed("MACH", "100", "E9", "95-105");
+        fixed("MACH", "80.0", "E9", "75-85");
+        fixed("MACH", "80 l/p", "E9", "75-85");
+        fixed("MACH", "75 - 85", "E9", "75-85");
+        fixed("MACH", "60 – 80 lần/phút", "E9", "60-80");
+        fixed("MACH", "85-75", "E9", "75-85");
+        error("MACH", "nhanh", "E9");
+        error("MACH", "60-", "E9");
+        error("MACH", "80.5", "E9");
+    }
+
+    #[test]
+    fn range_is_the_default_pulse_format() {
+        assert_eq!(pulse_fmt(), PulseFmt::Range);
     }
 
     #[test]
@@ -1046,5 +1117,8 @@ mod tests {
         assert_eq!(rule_hits(&with_v(valid_row(), "CHIEU_CAO", "1600"), "F9").len(), 1);
         assert_eq!(rule_hits(&with_v(valid_row(), "HUYET_AP", "300/80"), "F9").len(), 1);
         assert_eq!(rule_hits(&with_v(valid_row(), "MACH", "10"), "F9").len(), 1);
+        assert_eq!(rule_hits(&with_v(valid_row(), "MACH", "10-20"), "F9").len(), 1);
+        assert_eq!(rule_hits(&with_v(valid_row(), "MACH", "60-300"), "F9").len(), 1);
+        assert_eq!(rule_hits(&with_v(valid_row(), "MACH", "75-85"), "F9").len(), 0);
     }
 }

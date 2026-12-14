@@ -73,7 +73,7 @@ Ký hiệu: **L** = Lỗi (chặn import), **CB** = Cảnh báo, **TĐ** = sửa
   - **dấu phẩy** (theo ví dụ của template): `CHI_SO_BMI` (23,43), `NHIET_DO` (36,8), `TAI_*_NOI_THAM` (0,5), `TAI_*_NOI_THUONG` (cùng nhóm thính lực).
 - E7. Cột số có giá trị không phải số (chữ, ký tự lạ) → L.
 - E8. `HUYET_AP` không theo dạng `số/số` (ví dụ `120/80`) → L.
-- E9. `MACH` không phải một số nguyên (ví dụ `80`) → L. `80.0`, `80 l/p` → TĐ `80`; khoảng `75 - 85` → TĐ số giữa. Chữ → L, không sửa tự động.
+- E9. `MACH` không theo định dạng người dùng chọn (nút "Mạch" trên giao diện, áp dụng cả 3 loại phiếu; mặc định `số-số` theo hướng dẫn template) → L. Dạng `số-số`: `80` → TĐ `75-85` (x±5), `75 - 85` / `85-75` → TĐ `75-85`. Dạng một số: `80.0`, `80 l/p` → TĐ `80`; khoảng `75 - 85` → TĐ số giữa. Chữ → L, không sửa tự động.
 - E10. Mã tỉnh không phải 2 số, mã xã không phải 5 số → L.
 - E11. Mã ICD-10 sai dạng: chữ cái + 2 số (+ `.x`), nhiều mã phân cách bằng `;` → L. Mã triệu chứng cũng thuộc ICD-10 (R00–R99), nên dùng chung một mẫu. Phân cách bằng `,` hoặc khoảng trắng, hoặc viết thường → TĐ.
 
