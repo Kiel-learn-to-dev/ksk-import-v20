@@ -472,7 +472,7 @@ dependencies = [
 
 [[package]]
 name = "ksk-convert"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "calamine",
  "chrono",
